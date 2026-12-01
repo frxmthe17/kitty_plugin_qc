@@ -298,13 +298,44 @@ def do_tunnels(args) -> None:
         die(str(e))
 
 
+# ---------- deploy ----------
+
+def do_deploy(name: str | None, wait: bool) -> None:
+    from qc import deploy
+
+    if not name:
+        data = config.load()
+        if not data.deploys:
+            print("no deploys: add a file to ~/qc/deploy/<folder>/<name>.toml (see ~/qc/README.md)")
+        w = max([len(n) for n in data.deploys] + [4])
+        for d in sorted(data.deploys.values(), key=lambda d: (d.group, d.name)):
+            where = ", ".join(d.servers()) or "this computer"
+            print(f"{d.name:<{w}}  {d.title}  ({len(d.steps)} steps: {where})")
+        return
+    try:
+        code = deploy.run(name, ssh_env, fetch_secret)
+    except deploy.DeployError as e:
+        print(f"qc: {e}", file=sys.stderr)
+        code = 1
+    except KeyboardInterrupt:
+        print("\nqc: interrupted", file=sys.stderr)
+        code = 130
+    if wait and sys.stdin.isatty():
+        try:
+            input("\nEnter — close ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    sys.exit(code)
+
+
 # ---------- misc ----------
 
 def do_check() -> int:
     data = config.load()
     issues = config.check(data)
     sshgen.write(data)
-    print(f"servers {len(data.hosts)}, tunnels {len(data.tunnels)}, commands {len(data.commands)}")
+    print(f"servers {len(data.hosts)}, tunnels {len(data.tunnels)}, commands {len(data.commands)}, "
+          f"deploys {len(data.deploys)}")
     running = set()
     try:
         running = {(ports.norm_bind(t.get("bind")), t["local"])
@@ -455,6 +486,17 @@ def do_menu(args) -> None:
             subprocess.run(["kitty", "@", "launch", "--type=tab", *match, "--tab-title", value, *qc, "ssh", value])
             return
         do_ssh(value, [])
+    elif kind == "deploy":
+        if args.kitty:
+            qc = install.qc_command()
+            match = ["--match", f"window_id:{args.kitty}"] if install.kitty_window_ok(args.kitty) else []
+            subprocess.run(["kitty", "@", "launch", "--type=tab", *match, "--tab-title", f"deploy {value}",
+                            *qc, "deploy", value, "--wait"])
+        elif args.out:
+            with open(args.out, "w") as f:  # bash: put `qc deploy x` on the command line, Enter runs it
+                f.write(f"qc deploy {value}")
+        else:
+            do_deploy(value, False)
     elif kind == "type":
         # a password typed into the kitty window (no Enter, nothing in the shell history)
         if args.kitty and install.kitty_window_ok(args.kitty):
@@ -489,6 +531,10 @@ def main() -> None:
     t.add_argument("action", nargs="?", choices=["ls", "up", "down", "restart", "logs"])
     t.add_argument("names", nargs="*", help="tunnel or folder names (a folder includes its subfolders); 'all' for every tunnel")
     t.add_argument("-n", type=int, default=30, help="log lines")
+
+    dp = sub.add_parser("deploy", help="run a deploy from ~/qc/deploy; without a name — list them")
+    dp.add_argument("name", nargs="?")
+    dp.add_argument("--wait", action="store_true", help="wait for Enter at the end (a kitty tab opened by the menu)")
 
     e = sub.add_parser("edit", help="edit in vim: qc edit <server|tunnel|command|folder|file>; without a name opens ~/qc")
     e.add_argument("what", nargs="?")
@@ -526,6 +572,8 @@ def main() -> None:
         do_ssh(args.name, args.extra)
     elif args.cmd == "t":
         do_tunnels(args)
+    elif args.cmd == "deploy":
+        do_deploy(args.name, args.wait)
     elif args.cmd == "pass":
         do_pass(args.action, args.name)
     elif args.cmd in ("unlock", "lock"):

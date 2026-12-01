@@ -38,9 +38,30 @@ description = ""
 run = ""                  # {{{{name}}}} asks for a value when chosen
 tags = []
 '''),
+    # one file = one deploy; steps run in order, the first failing one stops the deploy
+    "dep": ("deploy", "", '''title = ""
+# template = "_common"    # take [vars] and [[steps]] from _common.toml in this folder; own [vars] win
+
+[vars]                    # {{{{name}}}} in steps; built in: {{{{tmp}}}} (temp folder here), {{{{stamp}}}}, {{{{name}}}}
+server = ""
+
+[[steps]]
+name = "build"
+local = """
+echo build here
+"""
+
+[[steps]]
+name = "install"
+on = "{{{{server}}}}"         # a server from ssh/; sudo_password = "…" on it types the sudo password
+confirm = "Install?"      # asked before the step
+run = """
+echo on the server
+"""
+'''),
 }
-ONE_PER_FILE = ("cmd",)
-NEW_NAME = {"ssh": "new-server", "tun": "new-tunnel", "cmd": "new-command"}
+ONE_PER_FILE = ("cmd", "dep")
+NEW_NAME = {"ssh": "new-server", "tun": "new-tunnel", "cmd": "new-command", "dep": "new-deploy"}
 TOML_LINE_RE = re.compile(r"at line (\d+)")
 
 
@@ -81,7 +102,7 @@ def entry_line(path: Path, table: str, name: str) -> int | None:
 
 
 def items(data: config.Data, tab: str) -> dict:
-    return {"ssh": data.hosts, "tun": data.tunnels, "cmd": data.commands}[tab]
+    return {"ssh": data.hosts, "tun": data.tunnels, "cmd": data.commands, "dep": data.deploys}[tab]
 
 
 def locate(data: config.Data, tab: str, name: str) -> tuple[Path, int | None]:
@@ -109,7 +130,7 @@ def dir_files(data: config.Data, tab: str, d: str) -> list[Path]:
 
 def find_any(data: config.Data, what: str) -> tuple[str, list[Path], int | None]:
     """For `qc edit`: an entry name (in any section) or a folder/file."""
-    for tab in ("ssh", "tun", "cmd"):
+    for tab in ("ssh", "tun", "cmd", "dep"):
         if what in items(data, tab):
             path, line = locate(data, tab, what)
             return tab, [path], line
@@ -118,7 +139,7 @@ def find_any(data: config.Data, what: str) -> tuple[str, list[Path], int | None]
     for cand in (p, base / what, base / f"{what}.toml"):
         if cand.is_file():
             return "", [cand.resolve()], None
-    for tab in ("ssh", "tun", "cmd"):
+    for tab in ("ssh", "tun", "cmd", "dep"):
         files = dir_files(data, tab, what)
         if files and what.strip("/"):
             return tab, files, None
@@ -161,14 +182,14 @@ class Draft:
         return True
 
 
-def new_command(data: config.Data, cwd: str, name: str) -> Draft:
-    """A new command is a new file: commands/<menu folder>/<name>.toml."""
-    sub, _, template = SECTIONS["cmd"]
+def new_command(data: config.Data, cwd: str, name: str, tab: str = "cmd") -> Draft:
+    """A new command (or deploy) is a new file: commands/<menu folder>/<name>.toml."""
+    sub, _, template = SECTIONS[tab]
     name = name.strip().removesuffix(".toml")
     if not config.NAME_RE.match(name):
         raise EditError(f"name '{name}': only Latin letters, digits, . _ -")
-    if name in data.commands:
-        raise EditError(f"command '{name}' already exists in {data.commands[name].file}")
+    if name in items(data, tab):
+        raise EditError(f"'{name}' already exists in {items(data, tab)[name].file}")
     folder = config.norm_dir(cwd)
     path = paths.data_dir() / sub / folder / f"{name}.toml" if folder else paths.data_dir() / sub / f"{name}.toml"
     if path.exists():
@@ -238,7 +259,8 @@ def after_edit(files: list[Path], message: str) -> Result:
         except ValueError:
             pass
     data = config.load()
-    mine = {n for store in (data.hosts, data.tunnels, data.commands) for n, x in store.items() if x.file in rels}
+    mine = {n for store in (data.hosts, data.tunnels, data.commands, data.deploys)
+            for n, x in store.items() if x.file in rels or getattr(x, "template_file", "") in rels}
     errors, line, bad_file = [], None, None
     for i in config.check(data):
         if i.level != "error":

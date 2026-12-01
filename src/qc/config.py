@@ -23,6 +23,7 @@ class Host:
     jump: str | None = None
     identity: str | None = None
     password: str | None = None  # entry name in the password vault, not the password itself
+    sudo_password: str | None = None  # vault entry that `qc deploy` types at a sudo prompt on this server
     options: dict[str, str] = field(default_factory=dict)
     description: str = ""
     group: str = ""  # menu folder: "prod/eu"
@@ -79,6 +80,46 @@ class Command:
 
 
 @dataclass
+class Step:
+    name: str
+    run: str
+    on: str = ""  # server from ssh/ (may be "{{server}}"); empty — runs on this computer
+    confirm: str = ""  # a question asked before the step; empty — no question
+
+
+@dataclass
+class Deploy:
+    """deploy/<folder>/<name>.toml: steps run one after another, on this computer or on servers.
+    `template = "_x"` takes vars and steps from deploy/<same folder>/_x.toml (files starting with _ are not deploys)."""
+    name: str
+    steps: list[Step]
+    vars: dict[str, str] = field(default_factory=dict)
+    title: str = ""
+    description: str = ""
+    group: str = ""
+    file: str = ""
+    template_file: str = ""
+
+    def render(self, text: str, extra: dict[str, str] | None = None) -> str:
+        """{{var}} → value; vars may refer to each other ({{repo}}-main). Unknown ones stay as they are."""
+        values = {**self.vars, **(extra or {})}
+        for _ in range(5):
+            new = PLACEHOLDER_RE.sub(lambda m: values.get(m.group(1), m.group(0)), text)
+            if new == text:
+                break
+            text = new
+        return text
+
+    def servers(self) -> list[str]:
+        out: list[str] = []
+        for st in self.steps:
+            on = self.render(st.on)
+            if on and on not in out:
+                out.append(on)
+        return out
+
+
+@dataclass
 class Issue:
     level: str  # error | warning
     text: str
@@ -93,6 +134,7 @@ class Data:
     hosts: dict[str, Host] = field(default_factory=dict)
     tunnels: dict[str, Tunnel] = field(default_factory=dict)
     commands: dict[str, Command] = field(default_factory=dict)
+    deploys: dict[str, Deploy] = field(default_factory=dict)
     issues: list[Issue] = field(default_factory=list)  # file read errors
 
 
@@ -161,6 +203,7 @@ def load(base: Path | None = None) -> Data:
                     name=name, host=str(h["host"]), user=h.get("user"),
                     port=int(h["port"]) if h.get("port") else None, jump=h.get("jump"),
                     identity=h.get("identity"), password=h.get("password"),
+                    sudo_password=h.get("sudo_password"),
                     options={str(k): str(v) for k, v in (h.get("options") or {}).items()},
                     description=h.get("description", ""), group=group, file=rel,
                 )
@@ -215,7 +258,75 @@ def load(base: Path | None = None) -> Data:
         )
         add("command", data.commands, path.stem, obj, rel)
 
+    # one file = one deploy, like commands; _name.toml — a template other deploys of the folder can use
+    for path in _files(base, "deploy"):
+        if path.stem.startswith("_"):
+            continue
+        doc = read(path)
+        if doc is None:
+            continue
+        rel = str(path.relative_to(base))
+        obj = _deploy(base, path, doc, rel, data.issues, read)
+        if obj:
+            add("deploy", data.deploys, path.stem, obj, rel)
+
     return data
+
+
+def _steps(raw, rel: str, issues: list) -> list[Step] | None:
+    if not isinstance(raw, list) or not raw:
+        issues.append(Issue("error", f"{rel}: no [[steps]]"))
+        return None
+    out = []
+    for i, st in enumerate(raw, 1):
+        if not isinstance(st, dict):
+            issues.append(Issue("error", f"{rel}: step {i} is not a table"))
+            return None
+        local, run, on = st.get("local"), st.get("run"), st.get("on", "")
+        if local is not None and (run is not None or on):
+            issues.append(Issue("error", f"{rel}: step {i}: either local = \"…\" or on = \"server\" + run = \"…\""))
+            return None
+        script = local if local is not None else run
+        if not isinstance(script, str) or not script.strip():
+            issues.append(Issue("error", f"{rel}: step {i}: no local or run"))
+            return None
+        if run is not None and not on:
+            issues.append(Issue("error", f"{rel}: step {i}: run needs on = \"server\" (or use local)"))
+            return None
+        confirm = st.get("confirm", "")
+        if confirm is True:
+            confirm = "Continue?"
+        out.append(Step(name=str(st.get("name") or f"step {i}"), run=script.strip(), on=str(on),
+                        confirm=str(confirm or "")))
+    return out
+
+
+def _deploy(base: Path, path: Path, doc: dict, rel: str, issues: list, read) -> Deploy | None:
+    tvars, tsteps, tfile = {}, None, ""
+    if doc.get("template"):
+        tpath = path.parent / (str(doc["template"]).removesuffix(".toml") + ".toml")
+        tfile = str(tpath.relative_to(base)) if tpath.is_relative_to(base) else str(tpath)
+        if not tpath.is_file():
+            issues.append(Issue("error", f"{rel}: template {tfile}: no such file"))
+            return None
+        tdoc = read(tpath)
+        if tdoc is None:
+            return None
+        tvars = tdoc.get("vars") or {}
+        if "steps" in tdoc:
+            tsteps = _steps(tdoc["steps"], tfile, issues)
+            if tsteps is None:
+                return None
+    steps = _steps(doc["steps"], rel, issues) if "steps" in doc else tsteps
+    if steps is None:
+        if "steps" not in doc and tsteps is None:
+            issues.append(Issue("error", f"{rel}: no [[steps]] (nor a template with them)"))
+        return None
+    values = {str(k): str(v) for k, v in {**tvars, **(doc.get("vars") or {})}.items()}
+    return Deploy(name=path.stem, steps=steps, vars=values, title=doc.get("title", ""),
+                  description=doc.get("description", ""),
+                  group=norm_dir("/".join(path.relative_to(base / "deploy").parts[:-1])), file=rel,
+                  template_file=tfile)
 
 
 def unprivileged_port_start() -> int:
@@ -249,6 +360,21 @@ def check(data: Data) -> list[Issue]:
             if h.password and h.password not in have:
                 issues.append(Issue("warning", f"server '{h.name}': password '{h.password}' is not in the vault "
                                                f"— add it in the Passwords tab or with qc pass add {h.password}"))
+
+    for d in data.deploys.values():
+        for st in d.steps:
+            if st.on and not d.render(st.on):
+                issues.append(Issue("error", f"deploy '{d.name}': step «{st.name}»: on = '{st.on}' is empty"))
+        for srv in d.servers():
+            if "{{" in srv:
+                issues.append(Issue("error", f"deploy '{d.name}': on = '{srv}': no such var in [vars]"))
+            elif srv not in data.hosts:
+                issues.append(Issue("error", f"deploy '{d.name}': on = '{srv}': no such server"))
+    if vault.initialized():
+        for h in data.hosts.values():
+            if h.sudo_password and h.sudo_password not in have:
+                issues.append(Issue("warning", f"server '{h.name}': sudo_password '{h.sudo_password}' is not in "
+                                               f"the vault — qc pass add {h.sudo_password}"))
 
     from qc import ports
 

@@ -17,6 +17,19 @@ search looks in the current folder and below.
   A tunnel with only `via` (no `local`/`remote`) keeps that server's connection open in the background:
   `ssh`, `scp` and jumps through it reuse it (an ssh master socket), so there is no new login or password prompt.
 
+## Deploy
+The Deploy tab runs scripts you used to type by hand: `deploy/<folder>/<name>.toml`, one file = one deploy.
+Steps run one after another — on this computer (`local = "…"`) or on a server from `ssh/` (`on = "server"`,
+`run = "…"`); the first failing step stops the deploy, `confirm = "…"` asks before a step. Every step gets a real
+terminal (progress bars, questions, Ctrl+C work), and the whole output goes to `~/.local/state/qc/deploy/<name>-<time>.log`.
+`{{var}}` comes from `[vars]` (built in: `{{tmp}}` — a temp folder here, `{{stamp}}`, `{{name}}`); a file whose name
+starts with `_` is a template: `template = "_common"` takes its vars and steps, so several deploys share one script.
+
+sudo: give the server `sudo_password = "<vault entry>"` and qc types it at the first sudo prompt of each step
+(after a short pause, so the prompt has switched echo off; it never appears in the log). If sudo rejects it,
+it is not sent again — you type it. Without `sudo_password` you just type it yourself.
+In kitty Enter opens the deploy in a new tab; in bash the menu puts `qc deploy <name>` on the command line.
+
 ## Installation
 ```
 pipx install git+https://github.com/frxmthe17/kitty_plugin_qc.git
@@ -63,6 +76,7 @@ qc ssh <server>          connect
 qc t                     tunnels and their state
 qc t up|down|restart <tunnel|folder|all>   (a folder includes its subfolders)
 qc t logs <tunnel>
+qc deploy [name]         run a deploy (no name — list them)
 qc edit [name|folder|file] edit in vim (no name — the ~/qc folder)
 qc pass [ls|add|set|rm|get|copy|init|passwd] [name]   password vault
 qc unlock | qc lock      unlock / lock the vault in the daemon

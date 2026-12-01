@@ -1,4 +1,4 @@
-"""qc menu: Connections / Tunnels / Commands / Passwords / Settings + a sync status line.
+"""qc menu: Connections / Tunnels / Commands / Deploy / Passwords / Settings + a sync status line.
 
 Connections, tunnels and commands are shown as a file system: a group is a folder you can enter,
 and an entry is a file.
@@ -19,8 +19,8 @@ from textual.widgets import DataTable, Footer, Input, Label, Static, TabbedConte
 
 from qc import client, clipboard, config, edit, install, paths, ports, settings, sync, vault
 
-TABS = ["ssh", "tun", "cmd", "pass", "set"]
-TREE_TABS = ("ssh", "tun", "cmd")  # folder-based tabs; passwords and settings are flat lists
+TABS = ["ssh", "tun", "cmd", "dep", "pass", "set"]
+TREE_TABS = ("ssh", "tun", "cmd", "dep")  # folder-based tabs; passwords and settings are flat lists
 UP = ".."
 TUN_ICONS = {"running": ("●", "green"), "starting": ("◐", "yellow"), "retry": ("↻", "yellow"),
              "error": ("✗", "red"), "stopped": ("○", "dim"), "password": ("?", "yellow")}
@@ -194,7 +194,7 @@ class QcApp(App[tuple | None]):
         yield SearchInput(placeholder="search in folder…  (Enter — open, ← / Backspace — back, Tab — next tab, "
                                       "Esc — quit)", id="search")
         with TabbedContent(initial="ssh"):
-            for tab, title in zip(TABS, ["Connections", "Tunnels", "Commands", "Passwords", "Settings"]):
+            for tab, title in zip(TABS, ["Connections", "Tunnels", "Commands", "Deploy", "Passwords", "Settings"]):
                 with TabPane(title, id=tab):
                     if tab in TREE_TABS or tab == "pass":
                         yield Static("/" if tab != "pass" else "", id=f"p-{tab}", classes="path")
@@ -207,6 +207,7 @@ class QcApp(App[tuple | None]):
             "ssh": ["Name", "Address", "Via", "Description"],
             "tun": ["", "Name", "Port", "Target", "State"],
             "cmd": ["Name", "Command", "Description", "Tags"],
+            "dep": ["Name", "Title", "Steps", "Where"],
             "pass": ["Name", "Used by"],
             "set": ["Setting", "Value"],
         }
@@ -421,6 +422,21 @@ class QcApp(App[tuple | None]):
         self.fill("set", [r for r in rows if self.matches(*[str(x) for x in r[1]])] or rows)
 
     @on(Input.Changed, "#search")
+    def render_dep(self) -> None:
+        deps = list(self.data.deploys.values())
+        dirs, here = self.listing("dep", deps, lambda d: (d.name, d.title, d.description, " ".join(d.servers())))
+        rows = self.up_row("dep", 4)
+        for d in dirs:
+            n = len(self.in_dir("dep", deps, d))
+            rows.append((f"d:{d}", (dir_label(d), Text(f"deploys: {n}", style="dim"), "", "")))
+        for d in here:
+            steps = " → ".join(st.name for st in d.steps)
+            rows.append((d.name, (Text(self.rel_name("dep", d), style="bold"), d.title,
+                                  steps[:60] + ("…" if len(steps) > 60 else ""),
+                                  ", ".join(d.servers()) or "this computer")))
+        self.set_path("dep")
+        self.fill("dep", rows)
+
     def search_changed(self) -> None:
         self.render_all()
 
@@ -601,6 +617,8 @@ class QcApp(App[tuple | None]):
                 self.tunnel_cmd(cmd, key)
         elif tab == "cmd":
             self.pick_command(self.data.commands[key])
+        elif tab == "dep":
+            self.exit(("deploy", key))
         elif tab == "set":
             self.settings_action(key)
         elif tab == "pass":
@@ -1025,6 +1043,9 @@ class QcApp(App[tuple | None]):
             full = f"{cwd}/{key[2:]}" if cwd else key[2:]
             return edit.dir_files(self.data, tab, full), None, f"/{full}/"
         path, line = edit.locate(self.data, tab, key)
+        d = self.data.deploys.get(key) if tab == "dep" else None
+        if d and d.template_file:
+            return [path, paths.data_dir() / d.template_file], line, key  # the deploy and its template as vim tabs
         return [path], line, key
 
     def action_edit(self) -> None:
@@ -1056,14 +1077,15 @@ class QcApp(App[tuple | None]):
                 if not name or not name.strip():
                     return
                 try:
-                    d = edit.new_command(self.data, cwd, name)
+                    d = edit.new_command(self.data, cwd, name, tab)
                 except edit.EditError as e:
                     self.notify(str(e), severity="error")
                     return
                 self.open_editor([d.path], d.line, d.name, draft=d)
 
-            self.push_screen(AskScreen(f"New command in ~/qc/commands/{cwd + '/' if cwd else ''}",
-                                       edit.unique_name(self.data, tab), "command name (Latin letters, . _ -)"), named)
+            what, sub = ("deploy", "deploy") if tab == "dep" else ("command", "commands")
+            self.push_screen(AskScreen(f"New {what} in ~/qc/{sub}/{cwd + '/' if cwd else ''}",
+                                       edit.unique_name(self.data, tab), f"{what} name (Latin letters, . _ -)"), named)
             return
         try:
             draft = edit.new_entry(self.data, tab, cwd)

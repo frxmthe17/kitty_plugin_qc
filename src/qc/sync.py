@@ -28,6 +28,9 @@ subfolders work too: `ssh/prod/eu.toml` → folder `prod/eu`. Entry names are sh
 - `tunnels/*.toml` — tunnels, kept up in the background by the `qcd` daemon.
 - `commands/<folder>/<name>.toml` — commands, one file = one command: the file name is the command name,
   the folder is the menu folder. `{{name}}` — ask for the value when the command is picked.
+- `deploy/<folder>/<name>.toml` — deploys, one file = one deploy: steps run in order, here (`local`) or on a server
+  (`on` + `run`), the first failing step stops it. `_name.toml` is a template, not a deploy: `template = "_name"`
+  takes its `[vars]` and `[[steps]]`. A server with `sudo_password = "<entry>"` gets its sudo password typed from the vault.
 - `secure/` — passwords, each in its own encrypted file.
 
 ```toml
@@ -46,6 +49,7 @@ jump = "bastion"          # = ssh -J
 # identity = "~/.ssh/id_ed25519"
 # password = "db"         # entry name in the password vault, not the password itself
 # options = { Compression = "yes" }
+# sudo_password = "db-sudo" # qc deploy types it at the sudo prompt on this server
 
 # tunnels/example.toml
 [tunnels.db-pg]
@@ -64,6 +68,25 @@ via = "bastion"           # only via: keep the connection open in the background
 title = "Active queries"
 run = "psql -h 127.0.0.1 -p {{port}} -U {{user}} -c 'select pid, state, query from pg_stat_activity'"
 tags = ["pg"]
+
+# deploy/example/app.toml — one deploy
+title = "App → db server"
+[vars]                    # {{name}} in steps; built in: {{tmp}} (a temp folder here), {{stamp}}, {{name}}
+src = "~/src/app"
+[[steps]]
+name = "archive main"
+local = "git -C {{src}} fetch -q origin main && git -C {{src}} archive -o {{tmp}}/app.zip origin/main"
+[[steps]]
+name = "upload"
+local = "scp {{tmp}}/app.zip db:"
+[[steps]]
+name = "install"
+on = "db"
+confirm = "Replace /opt/app?"
+run = '''
+sudo rm -rf /opt/app && sudo unzip -q ~/app.zip -d /opt/app
+cd /opt/app && docker compose up -d --build
+'''
 ```
 """
 
