@@ -21,7 +21,7 @@ import time
 import tty
 from pathlib import Path
 
-from qc import config, paths, sshgen
+from qc import config, paths, sshgen, vault
 
 SUDO_PROMPT = re.compile(r"\[sudo\][^\n]*:\s*$")  # "[sudo] password for x: ", "[sudo] пароль для x: "
 PRELUDE = "set -euo pipefail\n"
@@ -184,8 +184,11 @@ def run(name: str, ssh_env, get_secret) -> int:
         srv = d.render(srv, extra)
         envs[srv] = ssh_env(data, srv)
         entry = data.hosts[srv].sudo_password
-        if entry:
+        if entry and entry in (vault.names() if vault.initialized() else []):
             sudo[srv] = get_secret(entry)
+        elif entry:
+            say(f"{DIM}qc: sudo password '{entry}' for {srv} is not in the vault — type it at the prompt "
+                f"(qc pass add {entry} saves it){RESET}")
 
     log_dir().mkdir(parents=True, exist_ok=True)
     log_path = log_dir() / f"{name}-{stamp}.log"
