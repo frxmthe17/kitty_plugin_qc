@@ -11,6 +11,7 @@ import errno
 import fcntl
 import os
 import re
+import secrets
 import select
 import shlex
 import signal
@@ -21,7 +22,7 @@ import time
 import tty
 from pathlib import Path
 
-from qc import config, paths, sshgen, vault
+from qc import askpass, config, paths, sshgen, vault
 
 SUDO_PROMPT = re.compile(r"\[sudo\][^\n]*:\s*$")  # "[sudo] password for x: ", "[sudo] пароль для x: "
 PRELUDE = "set -euo pipefail\n"
@@ -190,6 +191,14 @@ def run(name: str, ssh_env, get_secret) -> int:
             say(f"{DIM}qc: sudo password '{entry}' for {srv} is not in the vault — type it at the prompt "
                 f"(qc pass add {entry} saves it){RESET}")
 
+    # local steps (scp, rsync to those servers) get the same passwords: every server of the deploy and its jump hosts
+    local_env = None
+    if any(envs.values()):
+        chain: list[str] = []
+        for srv in envs:
+            chain += [n for n in vault.host_chain(data, srv) if n not in chain]
+        local_env = askpass.env(chain, secrets.token_hex(8))
+
     log_dir().mkdir(parents=True, exist_ok=True)
     log_path = log_dir() / f"{name}-{stamp}.log"
     say(f"{BOLD}{CYAN}▶ {d.title or name}{RESET}  {DIM}log: {log_path}{RESET}")
@@ -204,7 +213,7 @@ def run(name: str, ssh_env, get_secret) -> int:
                 say(f"{RED}✗ stopped before step {i}{RESET}")
                 log.write(b"===== stopped by the user\n")
                 return 1
-            env = dict(envs.get(on) or os.environ)
+            env = dict((envs.get(on) if on else local_env) or os.environ)
             if on and "kitty" in env.get("TERM", ""):
                 env["TERM"] = "xterm-256color"  # servers do not know xterm-kitty
             t0 = time.time()
