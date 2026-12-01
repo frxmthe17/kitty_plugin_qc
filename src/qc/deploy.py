@@ -134,8 +134,10 @@ def run_pty(argv: list[str], env: dict[str, str], log, sudo_secret: str | None =
 def step_argv(data: config.Data, server: str, script: str) -> list[str]:
     if not server:
         return ["bash", "-c", PRELUDE + script]
-    # -t: a terminal on the server, so sudo, progress bars and questions behave as usual
-    return [paths.ssh_bin(), *sshgen.config_args(), "-t", server, "bash -c " + shlex.quote(PRELUDE + script)]
+    # -t: a terminal on the server, so sudo, progress bars and questions behave as usual;
+    # bash -l: a login shell, as when you log in by hand — ~/.profile sets PATH (pip/pipx tools in ~/.local/bin,
+    # e.g. the ansible that has the community.general collection)
+    return [paths.ssh_bin(), *sshgen.config_args(), "-t", server, "bash -lc " + shlex.quote(PRELUDE + script)]
 
 
 def ask(question: str) -> bool:
