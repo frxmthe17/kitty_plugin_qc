@@ -13,7 +13,7 @@ import signal
 import sys
 import time
 
-from qc import askpass, config, paths, ports, settings, sshgen, vault
+from qc import account, askpass, config, paths, ports, settings, sshgen, vault
 
 # (what to look for in ssh output, what to show, whether to retry)
 # Login errors are not retried: it is pointless, and fail2ban on the server may ban our IP.
@@ -165,10 +165,22 @@ class Daemon:
                         m = max(m, f.stat().st_mtime)
             except OSError:
                 pass
+        # the account: whose it is (settings of this computer) and its logins
+        for f in (paths.config_dir() / "settings.toml", account.hosts_file(account.current()) if account.current() else None):
+            try:
+                if f:
+                    m = max(m, f.stat().st_mtime)
+            except OSError:
+                pass
         return m
 
     def reload(self) -> None:
         self.mtime = self.scan_mtime()
+        login = account.current()
+        if login != getattr(self, "login", login) and self.identity is not None:
+            self.lock()  # another account on this computer: the old key must not stay unlocked
+            log("account changed — vault locked")
+        self.login = login
         data = config.load()
         self.issues = config.check(data)
         try:

@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from qc import askpass, client, config, install, paths, ports, settings, sshgen, sync, vault
+from qc import account, askpass, client, config, install, paths, ports, settings, sshgen, sync, vault
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -113,13 +113,10 @@ def do_pass(action: str, name: str | None) -> None:
 
     try:
         if action == "init":
-            vault.init(ask_new("new master password"))
-            vault.commit("qc: password vault created")
-            print("✓ vault created in ~/qc/secure — remember the master password, it cannot be recovered")
-            return
+            die("passwords belong to an account now: qc login <login> (the first login creates it)")
         if action == "passwd":
             if not vault.initialized():
-                die("no vault yet — qc pass init")
+                die("not logged in — qc login <login>")
             old = getpass.getpass("current master password: ")
             vault.change_master(old, ask_new("new master password"))
             vault.commit("qc: master password changed")
@@ -127,13 +124,13 @@ def do_pass(action: str, name: str | None) -> None:
             return
         if action == "ls":
             if not vault.initialized():
-                print("no vault yet — qc pass init (or the Passwords tab in the menu)")
+                print("not logged in — qc login <login> (the first login creates the account)")
                 return
             data = config.load()
             used: dict[str, list[str]] = {}
             for h in data.hosts.values():
-                if h.password:
-                    used.setdefault(h.password, []).append(h.name)
+                for entry in {h.password, h.sudo_password} - {None}:
+                    used.setdefault(entry, []).append(h.name)
             names = vault.names()
             w = max([len(n) for n in names] + [4])
             for n in names:
@@ -145,8 +142,7 @@ def do_pass(action: str, name: str | None) -> None:
             die(f"qc pass {action} <name>")
         if action in ("add", "set"):
             if not vault.initialized():
-                print("qc: no vault yet — creating it")
-                vault.init(ask_new("new master password"))
+                die("not logged in — qc login <login> (the first login creates the account)")
             if action == "add" and name in vault.names():
                 die(f"'{name}' already exists — qc pass set {name} to replace it")
             vault.put(name, ask_new(f"password '{name}'"))
@@ -164,6 +160,84 @@ def do_pass(action: str, name: str | None) -> None:
             print(f"✓ copied, the clipboard is cleared in {seconds} s")
     except (vault.VaultError, clipboard.ClipboardError) as e:
         die(str(e))
+
+
+def do_login(name: str | None, import_legacy: bool) -> None:
+    """qc login <login>: the first time creates the account (new master password), afterwards logs in to it
+    (its master password) — on any computer where the data repo is synced."""
+    try:
+        _do_login(name, import_legacy)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        die("cancelled")
+
+
+def _do_login(name: str | None, import_legacy: bool) -> None:
+    try:
+        if not name:
+            name = input("login: ")
+        name = account.check_login(name)
+        if account.exists(name):
+            pw = getpass.getpass(f"qc: master password of '{name}': ")
+            try:
+                account.login(name, pw)
+            except vault.VaultError as e:
+                die(str(e))
+            print(f"✓ logged in as {name}")
+        else:
+            known = account.logins()
+            print(f"qc: new account '{name}'" + (f" (existing: {', '.join(known)})" if known else ""))
+            print("qc: the master password locks all your passwords; forgotten — they are lost, nobody can recover it")
+            account.create(name, ask_new("new master password"))
+            pw = None
+            print(f"✓ account {name} created: {account.account_dir(name)}")
+        _relock(pw)
+        moved = account.absorb()
+        if moved:
+            print(f"✓ moved from shared ssh/ files into your account: {', '.join(moved)}")
+        if import_legacy or (account.legacy_exists() and _yes("copy passwords from the old shared vault (~/qc/secure)?")):
+            if not account.legacy_exists():
+                die("no old shared vault (~/qc/secure/identity.age)")
+            data = config.load()
+            mine = {x for h in data.hosts.values() for x in (h.password, h.sudo_password) if x}
+            old = getpass.getpass("qc: master password of the OLD shared vault: ")
+            try:
+                copied = account.import_legacy(old, mine)
+            except vault.VaultError as e:
+                die(str(e))
+            print(f"✓ copied {len(copied)}: {', '.join(copied) or '—'} (only those your servers refer to)")
+        sync.commit_local(f"qc: account {name}")
+        sshgen.write(config.load())
+    except account.AccountError as e:
+        die(str(e))
+
+
+def _yes(question: str) -> bool:
+    try:
+        return input(f"qc: {question} [y/N] ").strip().lower() in ("y", "yes", "д", "да")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def _relock(master: str | None) -> None:
+    """The daemon keeps the previous account's key — lock it; unlock the new one if the password is known."""
+    try:
+        client.ensure()
+        client.request("lock")
+        if master:
+            client.request("unlock", timeout=30, password=master)
+        client.request("reload", timeout=5)
+    except client.DaemonDown:
+        pass
+
+
+def do_logout() -> None:
+    who = account.current()
+    account.logout()
+    _relock(None)
+    sshgen.write(config.load())
+    print(f"✓ logged out{f' ({who})' if who else ''}: logins and passwords of the account are not used on this computer")
 
 
 def do_lock(lock: bool) -> None:
@@ -244,8 +318,8 @@ def offer_save(items: list[dict]) -> None:
             continue
         try:
             if not vault.initialized():
-                print("qc: no password vault yet — creating it")
-                vault.init(ask_new("new master password"))
+                print("qc: not logged in — qc login <login>, then save it again", file=sys.stderr)
+                return
             print("✓ " + edit.remember_password(data, it["server"], it["entry"], it["secret"]))
         except vault.VaultError as e:
             print(f"qc: {e}", file=sys.stderr)
@@ -371,6 +445,7 @@ def do_status() -> None:
     except client.DaemonDown as e:
         print(f"tunnels: {e}")
     print("sync: " + sync.status_line(sync.status())[1])
+    print("account: " + (account.current() or "not logged in — qc login <login>"))
     if vault.initialized():
         try:
             v = client.request("vault", timeout=2)
@@ -539,6 +614,11 @@ def main() -> None:
     e = sub.add_parser("edit", help="edit in vim: qc edit <server|tunnel|command|folder|file>; without a name opens ~/qc")
     e.add_argument("what", nargs="?")
 
+    lg = sub.add_parser("login", help="log in to your account (the first time it is created): logins and passwords")
+    lg.add_argument("name", nargs="?")
+    lg.add_argument("--import-legacy", action="store_true", help="copy passwords from the old shared ~/qc/secure")
+    sub.add_parser("logout", help="stop using the account on this computer")
+    sub.add_parser("whoami", help="the account of this computer")
     pw = sub.add_parser("pass", help="passwords: ls | add | set | rm | get | copy | init | passwd")
     pw.add_argument("action", nargs="?", default="ls",
                     choices=["ls", "add", "set", "rm", "get", "copy", "init", "passwd"])
@@ -574,6 +654,15 @@ def main() -> None:
         do_tunnels(args)
     elif args.cmd == "deploy":
         do_deploy(args.name, args.wait)
+    elif args.cmd == "login":
+        do_login(args.name, args.import_legacy)
+    elif args.cmd == "logout":
+        do_logout()
+    elif args.cmd == "whoami":
+        who = account.current()
+        print(who or "not logged in — qc login <login>")
+        if who and not account.exists(who):
+            print(f"qc: but {account.account_dir(who)} has no key — qc sync, or qc login {who} to create it")
     elif args.cmd == "pass":
         do_pass(args.action, args.name)
     elif args.cmd in ("unlock", "lock"):

@@ -10,7 +10,7 @@ def _xdg(var: str, default: Path) -> Path:
 
 
 def data_dir() -> Path:
-    """User data (a git repo): ssh/ tunnels/ commands/ secure/."""
+    """User data (a git repo): shared ssh/ tunnels/ commands/ deploy/ and accounts users/<login>/."""
     return Path(os.environ.get("QC_HOME") or HOME / "qc").expanduser()
 
 

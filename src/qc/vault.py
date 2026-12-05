@@ -1,10 +1,10 @@
-"""Password vault in ~/qc/secure — safe to keep in a (private) git repo.
+"""Password vault of the current account, ~/qc/users/<login>/secure — safe to keep in a (private) git repo.
 
-Layout:
-  secure/recipient.txt   public age key ("age1…"); anyone with the repo can ADD passwords, nobody can read them
-  secure/identity.age    the private age key, itself encrypted with the master password (scrypt)
-  secure/<name>.age      one password per file, encrypted to the public key — so two computers editing
-                         different passwords never conflict in git
+Layout (see account.py — every person has an own account, key and master password):
+  recipient.txt   public age key ("age1…"); passwords can be ADDED without the master password
+  identity.age    the private age key, itself encrypted with the account's master password (scrypt)
+  <name>.age      one password per file, encrypted to the public key — so two computers editing
+                  different passwords never conflict in git
 
 Reading a password needs the private key, which needs the master password. The daemon keeps the unlocked key
 in memory for a while (settings vault.timeout_hours), so ssh, tunnels and the menu do not ask every time.
@@ -38,11 +38,20 @@ def _pyrage():
 
 
 def secure_dir() -> Path:
-    return paths.data_dir() / "secure"
+    """The current account's vault. Not logged in — there is no vault."""
+    from qc import account
+
+    login = account.current()
+    if not login:
+        raise VaultError("not logged in — qc login <login> (the first login creates the account)")
+    return account.secure_dir(login)
 
 
 def initialized() -> bool:
-    d = secure_dir()
+    try:
+        d = secure_dir()
+    except VaultError:
+        return False
     return (d / IDENTITY).is_file() and (d / RECIPIENT).is_file()
 
 
@@ -58,7 +67,10 @@ def entry_path(name: str) -> Path:
 
 
 def names() -> list[str]:
-    d = secure_dir()
+    try:
+        d = secure_dir()
+    except VaultError:
+        return []
     if not d.is_dir():
         return []
     return sorted(p.stem for p in d.glob("*.age") if p.name != IDENTITY and NAME_RE.match(p.stem))
@@ -98,13 +110,13 @@ def _recipient():
         raise VaultError(f"the vault is not set up ({e})") from None
 
 
-def unlock(master: str):
+def unlock(master: str, d: Path | None = None):
     """Master password → the private key (pyrage Identity). Slow on purpose (scrypt, about a second)."""
     pyrage = _pyrage()
     try:
-        blob = (secure_dir() / IDENTITY).read_bytes()
+        blob = ((d or secure_dir()) / IDENTITY).read_bytes()
     except OSError:
-        raise VaultError("the vault is not set up — create it in the Passwords tab or with qc pass init") from None
+        raise VaultError("the account has no key — qc login <login> creates it") from None
     try:
         return pyrage.x25519.Identity.from_str(pyrage.passphrase.decrypt(blob, master).decode())
     except pyrage.DecryptError:
@@ -132,16 +144,16 @@ def remove(name: str) -> None:
         raise VaultError(f"no password '{name}'") from None
 
 
-def get(name: str, identity) -> str:
+def get(name: str, identity, d: Path | None = None) -> str:
     pyrage = _pyrage()
     try:
-        blob = entry_path(name).read_bytes()
+        blob = (d / f"{check_name(name)}.age" if d else entry_path(name)).read_bytes()
     except OSError:
         raise VaultError(f"no password '{name}' in the vault") from None
     try:
         return pyrage.decrypt(blob, [identity]).decode()
     except pyrage.DecryptError:
-        raise VaultError(f"password '{name}' was encrypted with another vault key") from None
+        raise VaultError(f"password '{name}' was encrypted with another key (not this account's)") from None
 
 
 def commit(message: str) -> None:

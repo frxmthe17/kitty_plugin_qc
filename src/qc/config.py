@@ -7,7 +7,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from qc import paths
+from qc import account, paths
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # {{port}} is a placeholder in commands (any alphabet); {{.Names}} (docker) and {{json .}} are not placeholders
@@ -198,12 +198,16 @@ def load(base: Path | None = None) -> Data:
             if not isinstance(h, dict) or not h.get("host"):
                 data.issues.append(Issue("error", f"{rel}: server '{name}' has no host field"))
                 continue
+            # logins and passwords are personal (users/<login>/hosts.toml), a shared file only has addresses
+            shared = [k for k in account.CRED_FIELDS if h.get(k) not in (None, "")]
+            if shared:
+                data.issues.append(Issue("warning", f"{rel}: server '{name}': {', '.join(shared)} in a shared file "
+                                                    "are not used — logins and passwords are per account; "
+                                                    "qc moves them to your users/<login>/hosts.toml when you save"))
             try:
                 obj = Host(
-                    name=name, host=str(h["host"]), user=h.get("user"),
+                    name=name, host=str(h["host"]),
                     port=int(h["port"]) if h.get("port") else None, jump=h.get("jump"),
-                    identity=h.get("identity"), password=h.get("password"),
-                    sudo_password=h.get("sudo_password"),
                     options={str(k): str(v) for k, v in (h.get("options") or {}).items()},
                     description=h.get("description", ""), group=group, file=rel,
                 )
@@ -211,6 +215,18 @@ def load(base: Path | None = None) -> Data:
                 data.issues.append(Issue("error", f"{rel}: server '{name}': {e}"))
                 continue
             add("server", data.hosts, name, obj, rel)
+
+    login = account.current()
+    mine, problems = account.creds(login)
+    data.issues += [Issue("warning", p) for p in problems]
+    for name, fields in mine.items():
+        h = data.hosts.get(name)
+        if h is None:
+            data.issues.append(Issue("warning", f"{account.USERS}/{login}/{account.HOSTS}: server '{name}' "
+                                                "is not in ssh/ (deleted or renamed?)"))
+            continue
+        for k, v in fields.items():
+            setattr(h, k, v)
 
     for path in _files(base, "tunnels"):
         doc = read(path)

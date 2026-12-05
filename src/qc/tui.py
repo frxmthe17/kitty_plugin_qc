@@ -17,7 +17,7 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Input, Label, Static, TabbedContent, TabPane
 
-from qc import client, clipboard, config, edit, install, paths, ports, settings, sync, vault
+from qc import account, client, clipboard, config, edit, install, paths, ports, settings, sync, vault
 
 TABS = ["ssh", "tun", "cmd", "dep", "pass", "set"]
 TREE_TABS = ("ssh", "tun", "cmd", "dep")  # folder-based tabs; passwords and settings are flat lists
@@ -378,12 +378,12 @@ class QcApp(App[tuple | None]):
     def render_pass(self) -> None:
         label = self.query_one("#p-pass", Static)
         if not vault.initialized():
-            label.update("no password vault yet")
-            self.fill("pass", [("init", (Text("create the password vault — press Enter and choose a master password",
+            label.update("not logged in")
+            self.fill("pass", [("init", (Text("log in to your account — press Enter (the first time it is created)",
                                               style="yellow"), ""))])
             return
         hint = "Enter — copy" + (", Ctrl+T — type into the window" if self.mode == "kitty" else "")
-        label.update(f"vault: {self.vault_text()}    {hint}")
+        label.update(f"{account.current()}: {self.vault_text()}    {hint}")
         used: dict[str, list[str]] = {}
         for h in self.data.hosts.values():
             if h.password:
@@ -415,8 +415,11 @@ class QcApp(App[tuple | None]):
                        Text(f"{errors} errors, {warns} warnings — press Enter", style="red" if errors else "yellow")
                        if self.issues else Text("all good", style="green"))),
             ("where", ("Data folder", str(paths.data_dir()))),
+            ("account", ("Account (logins, passwords)",
+                         f"{account.current()}  (Enter — log in as another)" if vault.initialized()
+                         else Text("not logged in — press Enter", style="yellow"))),
             ("vault", ("Password vault", (self.vault_text() + "  (Enter — change the master password)")
-                       if vault.initialized() else Text("not set up — press Enter to create", style="yellow"))),
+                       if vault.initialized() else Text("log in first", style="dim"))),
             ("autolock", ("Lock the vault after", self.autolock_text() + "  (Enter — change)")),
         ]
         self.fill("set", [r for r in rows if self.matches(*[str(x) for x in r[1]])] or rows)
@@ -711,8 +714,8 @@ class QcApp(App[tuple | None]):
         it = items[i]
         server = it["server"]
         refers = self.data.hosts.get(server) and self.data.hosts[server].password
-        text = (f"It is stored encrypted in ~/qc/secure as '{it['entry']}'"
-                + ("." if refers else f", and server '{server}' will refer to it (password = \"{it['entry']}\")."))
+        text = (f"It is stored encrypted in your account ({account.current() or 'log in first'}) as '{it['entry']}'"
+                + ("." if refers else f", and server '{server}' will refer to it for you only."))
 
         def save_then_next() -> None:
             try:
@@ -808,6 +811,8 @@ class QcApp(App[tuple | None]):
             self.push_screen(TextScreen("Sync log", "\n".join(sync.log_tail(40))))
         elif key == "check":
             self.push_screen(TextScreen("Settings check: ~/qc", "\n".join(map(str, self.issues))))
+        elif key == "account":
+            self.vault_init()
         elif key == "vault":
             self.vault_passwd() if vault.initialized() else self.vault_init()
         elif key == "autolock":
@@ -853,19 +858,60 @@ class QcApp(App[tuple | None]):
         self.push_screen(AskScreen(title, password=True), first)
 
     def vault_init(self, then=None) -> None:
-        def got(master: str) -> None:
+        """Log in to an account: the first time it is created (new master password), afterwards its master password."""
+        def got_login(name: str | None) -> None:
+            if not name or not name.strip():
+                return
             try:
-                vault.init(master)
-            except vault.VaultError as e:
+                name = account.check_login(name)
+            except account.AccountError as e:
                 self.notify(str(e), severity="error")
                 return
-            vault.commit("qc: password vault created")
-            self.notify("remember the master password — it cannot be recovered", title="password vault created")
-            self.load_data()
-            if then:
-                then()
+            if account.exists(name):
+                self.ask_master(lambda pw: self.account_login(name, pw, then), f"Master password of '{name}'")
+            else:
+                self.ask_new_secret(f"New account '{name}': master password (forgotten — your passwords are lost)",
+                                    lambda pw: self.account_create(name, pw, then))
 
-        self.ask_new_secret("New master password for the vault (keys of all your passwords)", got)
+        known = account.logins()
+        self.push_screen(AskScreen("Your qc login" + (f" (existing: {', '.join(known)})" if known else ""),
+                                   value=account.current() or "", placeholder="e.g. aidos"), got_login)
+
+    @work(thread=True, group="vault")
+    def account_login(self, name: str, master: str, then=None) -> None:
+        try:
+            account.login(name, master)
+        except (account.AccountError, vault.VaultError) as e:
+            self.call_from_thread(self.notify, str(e), severity="error")
+            return
+        self.after_account(name, master, f"logged in as {name}", then)
+
+    @work(thread=True, group="vault")
+    def account_create(self, name: str, master: str, then=None) -> None:
+        try:
+            account.create(name, master)
+        except (account.AccountError, vault.VaultError) as e:
+            self.call_from_thread(self.notify, str(e), severity="error")
+            return
+        self.after_account(name, master, f"account {name} created — remember the master password", then)
+
+    def after_account(self, name: str, master: str, msg: str, then) -> None:
+        """(worker thread) the daemon drops the previous account's key and opens this one."""
+        try:
+            account.absorb()
+            sync.commit_local(f"qc: account {name}")
+        except Exception:  # noqa: BLE001 — committed by the next sync
+            pass
+        try:
+            client.request("lock")
+            client.request("unlock", timeout=30, password=master)
+            client.request("reload", timeout=5)
+        except client.DaemonDown:
+            pass
+        self.call_from_thread(self.notify, msg, title="account")
+        self.call_from_thread(self.load_data)
+        if then:
+            self.call_from_thread(then)
 
     def vault_passwd(self) -> None:
         def got_old(old: str) -> None:

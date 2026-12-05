@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from qc import paths, settings
 
 SKELETON_MSG = "qc: initial layout"
-SUBDIRS = ("ssh", "tunnels", "commands", "secure")
+SUBDIRS = ("ssh", "tunnels", "commands", "users")
 
 DATA_README = """\
 # qc data
@@ -31,7 +31,11 @@ subfolders work too: `ssh/prod/eu.toml` → folder `prod/eu`. Entry names are sh
 - `deploy/<folder>/<name>.toml` — deploys, one file = one deploy: steps run in order, here (`local`) or on a server
   (`on` + `run`), the first failing step stops it. `_name.toml` is a template, not a deploy: `template = "_name"`
   takes its `[vars]` and `[[steps]]`. A server with `sudo_password = "<entry>"` gets its sudo password typed from the vault.
-- `secure/` — passwords, each in its own encrypted file.
+- `users/<login>/` — accounts: logins (`hosts.toml`) and passwords (`secure/`, each in its own encrypted file)
+  of one person, under that person's own master password. Everything above is shared and has no logins or passwords:
+  a `user`/`password` written into `ssh/` is moved to the account of whoever saved it. `qc login <login>` —
+  the first time it creates the account, on another computer it logs in to it. Nobody writes into other
+  people's folders (qc does not commit such changes). A forgotten master password cannot be recovered.
 
 ```toml
 # ssh/example.toml
@@ -39,17 +43,19 @@ group = "Example"
 
 [hosts.bastion]
 host = "10.0.0.1"
-user = "admin"
 
 [hosts.db]
 host = "192.168.1.10"
-user = "pam"
 jump = "bastion"          # = ssh -J
 # port = 2222
-# identity = "~/.ssh/id_ed25519"
-# password = "db"         # entry name in the password vault, not the password itself
 # options = { Compression = "yes" }
-# sudo_password = "db-sudo" # qc deploy types it at the sudo prompt on this server
+
+# users/alice/hosts.toml — Alice's own logins (Bob has his own users/bob/hosts.toml)
+[hosts.db]
+user = "alice"
+# identity = "~/.ssh/id_ed25519"
+password = "db"           # entry name in users/alice/secure, not the password itself
+sudo_password = "db-sudo" # qc deploy types it at the sudo prompt on this server
 
 # tunnels/example.toml
 [tunnels.db-pg]
@@ -142,8 +148,52 @@ def branch() -> str:
     return git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
 
 
+def _foreign_paths(staged: list[str]) -> list[str]:
+    """Changes in other people's account folders (users/<other>/…): nobody but the owner writes there."""
+    from qc import account
+
+    me = account.current()
+    out = []
+    for p in staged:
+        parts = p.split("/")
+        if len(parts) > 2 and parts[0] == account.USERS and parts[1] != me:
+            out.append(p)
+    return out
+
+
+def _put_back(foreign: list[str]) -> str:
+    """Return other people's files to the last committed state; what was on disk is kept in the state folder."""
+    keep = paths.state_dir() / "foreign" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    for rel in foreign:
+        src = paths.data_dir() / rel
+        if src.is_file():
+            dst = keep / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+    git("reset", "-q", "--", *foreign, check=False)
+    tracked = set(git("ls-files", "--", *foreign, check=False).stdout.split())
+    if tracked:
+        git("checkout", "-q", "HEAD", "--", *sorted(tracked), check=False)
+    for rel in set(foreign) - tracked:
+        (paths.data_dir() / rel).unlink(missing_ok=True)
+    return str(keep)
+
+
 def commit_local(message: str) -> bool:
+    from qc import account
+
+    try:
+        account.absorb()  # logins/passwords in shared files → the account of whoever saved them
+    except (OSError, account.AccountError):
+        pass
     git("add", "-A")
+    staged = git("diff", "--cached", "--name-only", "-z", check=False).stdout.split("\0")
+    foreign = _foreign_paths([p for p in staged if p])
+    if foreign:
+        kept = _put_back(foreign)
+        with open(paths.state_dir() / "sync.log", "a") as f:
+            stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+            f.write(f"{stamp} ⚠ not committed — other accounts' files: {', '.join(foreign)} (copy: {kept})\n")
     if git("diff", "--cached", "--quiet", check=False).returncode == 0:
         return False
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -162,7 +212,6 @@ def _write_skeleton() -> None:
     for name, text in (("README.md", DATA_README), (".gitignore", GITIGNORE)):
         if not (base / name).exists():
             (base / name).write_text(text)
-    os.chmod(base / "secure", 0o700)
 
 
 def init_local() -> None:

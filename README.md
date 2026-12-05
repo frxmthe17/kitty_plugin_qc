@@ -40,19 +40,31 @@ an `Include` in `~/.ssh/config`, hotkeys in `~/.bashrc` and `kitty.conf` (inside
 `qc uninstall` removes all of that and leaves the data alone. Upgrade: `pipx upgrade qc`.
 
 ## Data
-`~/qc` is a separate private git repo: `ssh/ tunnels/ commands/ secure/` (format — see `~/qc/README.md`).
+`~/qc` is a separate private git repo: shared `ssh/ tunnels/ commands/ deploy/` and accounts `users/<login>/`
+(format — see `~/qc/README.md`).
 The URL is set in the Settings menu or with `qc config sync.remote <url>`; sync runs automatically once a day,
 `qc sync` — right now.
 
-## Passwords
-Passwords live in the data repo too, encrypted with [age](https://age-encryption.org) — so they sync through
-your private git like everything else:
+## Accounts and passwords
+One repo can serve a whole team. What is shared and what is personal:
 
-- `secure/<name>.age` — one file per password, encrypted to the vault's public key (`secure/recipient.txt`).
-  Adding a password needs no master password; reading one does.
-- `secure/identity.age` — the vault's private key, itself encrypted with your master password.
-  A new computer needs nothing but the repo and the master password. Lose the master password — lose the passwords.
-- A server refers to a password by name: `password = "db"` in `ssh/*.toml`.
+- shared — `ssh/ tunnels/ commands/ deploy/`: addresses, ports, jumps, steps. A new server or tunnel reaches
+  everybody with the next sync, without anybody's login or password.
+- personal — logins and passwords, in an account folder `users/<login>/`:
+  - `hosts.toml` — your `user`, `password`, `sudo_password`, `identity` per server name;
+  - `secure/<name>.age` — your passwords, one file each, encrypted with [age](https://age-encryption.org) to the
+    account's public key (`secure/recipient.txt`): adding one needs no master password, reading one does;
+  - `secure/identity.age` — the account's private key, itself encrypted with the account's master password.
+
+`qc login <login>` (or Enter in the Passwords tab): the first time it creates the account and asks for a new master
+password; on another computer, once the repo is synced, the same login and master password bring back all saved
+logins and passwords. Lose the master password — lose the passwords (the logins in `hosts.toml` stay).
+
+A `user = …` or `password = …` typed into a shared `ssh/*.toml` is not used: when the file is saved, qc moves it
+into the account of whoever saved it, so one person's login never overwrites the others'. qc does not commit changes
+to other people's `users/<login>/` (it puts their files back and keeps your copy in `~/.local/state/qc/foreign/`).
+An old shared vault (`~/qc/secure`, one master password for everybody) — `qc login` offers to copy your passwords
+from it.
 
 The daemon keeps the vault unlocked in memory for `vault.timeout_hours` (8 by default), so `qc ssh`, tunnels
 and the menu do not ask again. ssh gets the password through `qc-askpass` (`SSH_ASKPASS`): it never appears
@@ -78,7 +90,8 @@ qc t up|down|restart <tunnel|folder|all>   (a folder includes its subfolders)
 qc t logs <tunnel>
 qc deploy [name]         run a deploy (no name — list them)
 qc edit [name|folder|file] edit in vim (no name — the ~/qc folder)
-qc pass [ls|add|set|rm|get|copy|init|passwd] [name]   password vault
+qc login [login] | qc logout | qc whoami   your account: logins and passwords
+qc pass [ls|add|set|rm|get|copy|passwd] [name]   the account's passwords
 qc unlock | qc lock      unlock / lock the vault in the daemon
 qc check                 port conflicts, broken references
 qc status | qc sync | qc config

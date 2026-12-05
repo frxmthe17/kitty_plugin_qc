@@ -8,17 +8,17 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from qc import config, paths, settings, sshgen
+from qc import account, config, paths, settings, sshgen
 
 # menu section → (folder in ~/qc, TOML table, template for a new entry)
 SECTIONS = {
     "ssh": ("ssh", "hosts", '''
 [hosts.{name}]
-host = ""                 # address
-user = ""
+host = ""                 # address (shared: everybody gets the server)
+user = ""                 # YOUR login: on save qc moves it to your account (users/<login>/hosts.toml)
 # jump = ""               # jump host (= ssh -J)
 # port = 22
-# password = ""           # entry name in the password vault, not the password itself
+# password = ""           # YOUR vault entry name (not the password itself) — also moved to your account
 description = ""
 '''),
     "tun": ("tunnels", "tunnels", '''
@@ -258,6 +258,10 @@ def after_edit(files: list[Path], message: str) -> Result:
             rels.add(str(f.resolve().relative_to(base.resolve())))
         except ValueError:
             pass
+    try:
+        account.absorb()  # logins/passwords typed into shared files go to the account of whoever saved them
+    except (OSError, account.AccountError):
+        pass
     data = config.load()
     mine = {n for store in (data.hosts, data.tunnels, data.commands, data.deploys)
             for n, x in store.items() if x.file in rels or getattr(x, "template_file", "") in rels}
@@ -296,22 +300,15 @@ def snapshot(files: list[Path]) -> dict[Path, float]:
 
 
 def remember_password(data: config.Data, server: str, entry: str, secret: str) -> str:
-    """Save a typed password in the vault; if the server has no `password = …` yet, add that line under
-    its [hosts.<name>] header (the rest of the file, comments included, stays as it is). Returns what was done."""
+    """Save a typed password in the account's vault; if the server has no `password = …` in the account yet,
+    the account's hosts.toml gets it. Returns what was done."""
     from qc import vault
 
     vault.put(entry, secret)
     done = f"password '{entry}' saved"
     h = data.hosts.get(server)
-    if h and not h.password:
-        path = paths.data_dir() / h.file
-        line = entry_line(path, "hosts", server)
-        if line:
-            lines = path.read_text().splitlines(keepends=True)
-            lines.insert(line, f"password = {toml_str(entry)}\n")
-            path.write_text("".join(lines))
-            done += f", server '{server}' now refers to it ({h.file})"
-        else:
-            done += f"; add password = \"{entry}\" to server '{server}' by hand"
+    if h and h.password != entry:
+        account.set_creds(server, password=entry)
+        done += f", server '{server}' now refers to it (your {account.USERS}/{account.current()}/{account.HOSTS})"
     vault.commit(f"qc: password {entry} saved")
     return done
