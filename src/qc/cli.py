@@ -188,8 +188,8 @@ def _do_login(name: str | None, import_legacy: bool) -> None:
             known = account.logins()
             print(f"qc: new account '{name}'" + (f" (existing: {', '.join(known)})" if known else ""))
             print("qc: the master password locks all your passwords; forgotten — they are lost, nobody can recover it")
-            account.create(name, ask_new("new master password"))
-            pw = None
+            pw = ask_new("new master password")
+            account.create(name, pw)
             print(f"✓ account {name} created: {account.account_dir(name)}")
         _relock(pw)
         moved = account.absorb()
