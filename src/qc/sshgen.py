@@ -53,7 +53,7 @@ def render(data: Data) -> str:
 def write(data: Data) -> Path:
     path = paths.generated_ssh_config()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # the daemon and the menu may write it at the same time
     tmp.write_text(render(data))
     os.chmod(tmp, 0o600)
     tmp.replace(path)
