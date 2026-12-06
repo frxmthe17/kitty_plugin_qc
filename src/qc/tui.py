@@ -215,7 +215,6 @@ class QcApp(App[tuple | None]):
             self.table(tab).add_columns(*names)
         if self.popup:
             self.screen.add_class("popup")
-        self.screen.border_title = "qc"
         self.load_data()
         self.query_one("#search", Input).focus()
         self.poll_tunnels()
@@ -236,7 +235,19 @@ class QcApp(App[tuple | None]):
     def load_data(self) -> None:
         self.data = config.load()
         self.issues = config.check(self.data)
+        self.show_account()
         self.render_all()
+
+    def account_text(self) -> str:
+        who = account.current()
+        if not who:
+            return "not logged in"
+        return who if vault.initialized() else f"{who} (no key yet — qc login {who})"
+
+    def show_account(self) -> None:
+        """The account of this computer: in the window title and at the start of the status line."""
+        self.screen.border_title = f"qc · {self.account_text()}"
+        self.sub_title = self.account_text()
 
     def matches(self, *fields) -> bool:
         q = self.query_one("#search", Input).value.lower().split()
@@ -498,7 +509,9 @@ class QcApp(App[tuple | None]):
     def _set_status(self, level: str, text: str) -> None:
         w = self.query_one("#status", Static)
         w.set_classes(level)
-        w.update(text + ("    Ctrl+S — sync" if level != "off" else ""))
+        who = account.current()
+        head = f"👤 {who}" if who else "👤 not logged in (Passwords tab → Enter)"
+        w.update(f"{head}  ·  {text}" + ("    Ctrl+S — sync" if level != "off" else ""))
 
     @work(thread=True, group="fetch")
     def fetch_remote(self) -> None:
