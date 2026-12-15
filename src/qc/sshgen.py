@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from pathlib import Path
 
 from qc import paths
@@ -33,17 +34,32 @@ def render(data: Data) -> str:
         if h.description:
             lines.append(f"# {h.description}")
         lines.append(f"Host {h.name}")
-        hop = data.hosts.get(h.hop) if h.hop and not h.jump else None
-        lines += _conn(hop or h, kept)
-        if hop:
-            # ssh to the hop server and run ssh there: its sshd does not forward ports, so ProxyJump cannot work
-            target = f"{h.user}@{h.host}" if h.user else h.host
-            port = f" -p {h.port}" if h.port and h.port != 22 else ""
-            remote = f"ssh -t{port} '{target}'".replace("%", "%%")  # ssh_config expands %-tokens here
+        base, hops = _hops(data, h)
+        lines += _conn(base, kept)
+        if hops:
+            # ssh to the hop server and run ssh there: its sshd does not forward ports, so ProxyJump cannot work.
+            # A hop of a hop nests: ssh -t b 'ssh -t c' — each level is quoted for the shell of the server before it
+            remote = ""
+            for x in reversed(hops):
+                target = f"{x.user}@{x.host}" if x.user else x.host
+                port = f" -p {x.port}" if x.port and x.port != 22 else ""
+                remote = f"ssh -t{port} {shlex.quote(target)}" + (f" {shlex.quote(remote)}" if remote else "")
             lines.append("    RequestTTY yes")
-            lines.append(f"    RemoteCommand {remote}")  # as is: ssh takes the rest of the line, quotes included
+            # as is: ssh takes the rest of the line, quotes included; ssh_config expands %-tokens here
+            lines.append(f"    RemoteCommand {remote.replace('%', '%%')}")
         lines.append("")
     return "\n".join(lines)
+
+
+def _hops(data: Data, h) -> tuple:
+    """(the server ssh connects to, the servers reached from it by hop, outer first).
+    No hop: (h, []). bastion ← crm (hop bastion) ← db (hop crm): db → (bastion, [crm, db])."""
+    chain, cur, seen = [], h, set()
+    while cur.hop and not cur.jump and cur.hop in data.hosts and cur.name not in seen:
+        seen.add(cur.name)
+        chain.append(cur)
+        cur = data.hosts[cur.hop]
+    return cur, chain[::-1]
 
 
 def _conn(h, kept: set) -> list[str]:

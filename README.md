@@ -23,7 +23,8 @@ search looks in the current folder and below.
 - A bastion that forbids port forwarding breaks `jump` (ProxyJump). Give the server `hop = "<bastion>"` instead:
   qc logs in to the bastion and runs `ssh -t <login>@<host>` there (login and port of the server, from its cred).
   It is an interactive login only — no tunnels, `scp` or jumps through such a server; the password of the second
-  hop is typed by hand.
+  hop is typed by hand. A hop may itself be reached by hop (`db` hop `app`, `app` hop `bastion`): qc nests the
+  commands — `ssh -t app 'ssh -t db'` on the bastion.
 
 ## Deploy
 The Deploy tab runs scripts you used to type by hand: `deploy/<folder>/<name>.toml`, one file = one deploy.

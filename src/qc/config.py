@@ -454,8 +454,6 @@ def check(data: Data) -> list[Issue]:
                 issues.append(Issue("error", f"server '{h.name}': jump and hop together — keep one of them"))
             elif h.hop not in data.hosts:
                 issues.append(Issue("error", f"server '{h.name}': hop '{h.hop}': no such server"))
-            elif data.hosts[h.hop].hop:
-                issues.append(Issue("error", f"server '{h.name}': hop '{h.hop}' itself has a hop — not supported"))
     hopped = {h.name for h in data.hosts.values() if h.hop}
     for h in data.hosts.values():
         if h.jump in hopped:
