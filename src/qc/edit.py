@@ -340,3 +340,49 @@ def default_scope(h: config.Host, field: str = "password") -> str:
     if src:
         return src
     return "mine" if account.current() else "system"
+
+
+def _move_fields(data: config.Data, server: str, to: str, move: bool) -> str:
+    """to "mine": fields that come from the team's file → your hosts.toml (move: removed from the team's file).
+    to "system": your fields → the team's file (over its values), removed from yours."""
+    from qc import vault
+
+    h = data.hosts.get(server)
+    if h is None:
+        raise EditError(f"no server '{server}'")
+    src = "system" if to == "mine" else "mine"
+    if any(s == src for s in h.locked.values()):
+        raise EditError("a password is still encrypted — qc unlock first")
+    fields = [f for f in hosttext.FIELDS if h.sources.get(f) == src and getattr(h, f)]
+    if not fields:
+        raise EditError(f"nothing to move: no fields come from {src}")
+    me = account.current()
+    if not me or not vault.initialized():
+        raise EditError("not logged in — qc login <login>")
+    if to == "system" and not vault.system_initialized():
+        raise EditError("the team's key is not set up — qc system init")
+    team, mine = paths.data_dir() / h.file, account.hosts_file(me)
+    dst, srcp = (mine, team) if to == "mine" else (team, mine)
+    dtext = dst.read_text() if dst.exists() else ""
+    stext = srcp.read_text() if srcp.exists() else ""
+    for f in fields:
+        dtext = hosttext.set_field(dtext, server, f, getattr(h, f))
+        if to == "system" or move:
+            stext = hosttext.remove_field(stext, server, f)
+    if to == "system":
+        stext = hosttext.drop_empty_section(stext, server)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(dtext)
+    if stext != (srcp.read_text() if srcp.exists() else ""):
+        srcp.write_text(stext)
+    return ", ".join(fields)
+
+
+def make_mine(data: config.Data, server: str, move: bool = False) -> str:
+    f = _move_fields(data, server, "mine", move)
+    return f"{f} of {server} copied to your own file" + (" and removed from the team's" if move else "")
+
+
+def make_system(data: config.Data, server: str) -> str:
+    f = _move_fields(data, server, "system", True)
+    return f"{f} of {server} moved to the team's file — everybody sees them"

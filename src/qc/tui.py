@@ -266,6 +266,8 @@ class QcApp(App[tuple | None]):
         Binding("ctrl+l", "logs", "tunnel: log"),
         Binding("ctrl+p", "pass_password", "set password", priority=True),
         Binding("ctrl+t", "pass_type", "type into window", priority=True),
+        Binding("ctrl+k", "pass_mine", "make mine", priority=True),
+        Binding("ctrl+o", "pass_system", "make shared", priority=True),
         Binding("ctrl+l", "lock", "lock vault"),
         Binding("ctrl+s", "sync", "sync"),
         Binding("backspace", "up", show=False),  # when the table has focus (clicked with the mouse)
@@ -1238,6 +1240,46 @@ class QcApp(App[tuple | None]):
         key = self.current_key()
         if key in self.data.hosts:
             self.pass_new_password(key)
+
+    def _pass_move(self, to: str) -> None:
+        server = self.current_key()
+        if self.tab != "pass" or server not in self.data.hosts:
+            return
+
+        def run(move: bool) -> None:
+            try:
+                msg = edit.make_mine(self.data, server, move) if to == "mine" else edit.make_system(self.data, server)
+            except (edit.EditError, vault.VaultError) as e:
+                self.notify(str(e), severity="error")
+                return
+            vault.commit(f"qc: {server} made {'mine' if to == 'mine' else 'shared'}")
+            self.load_data()
+            self.notify(msg, title="passwords", timeout=8)
+
+        if to == "system":
+            self.push_screen(ConfirmScreen(f"Make {server} shared?", "The login and password become visible to all "
+                                           "members of system — continue?", "Enter — continue, Esc — cancel"),
+                             lambda ok: run(False) if ok else None)
+            return
+
+        def second(remove: bool | None) -> None:
+            run(bool(remove))
+
+        def first(ok: bool | None) -> None:
+            if not ok:
+                return
+            self.push_screen(ConfirmScreen(f"Remove them from the shared file too?",
+                                           "Enter — remove (only yours remain), Esc — keep the shared ones.",
+                                           "Enter — remove, Esc — keep"), second)
+
+        self.push_screen(ConfirmScreen(f"Copy the login and password of {server} to your account?",
+                                       "The shared ones stay.", "Enter — copy, Esc — cancel"), first)
+
+    def action_pass_mine(self) -> None:
+        self._pass_move("mine")
+
+    def action_pass_system(self) -> None:
+        self._pass_move("system")
 
     def action_pass_type(self) -> None:
         h = self.data.hosts.get(self.current_key() or "")

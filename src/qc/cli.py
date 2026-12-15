@@ -136,7 +136,7 @@ def pass_table(data: config.Data) -> list[list[str]]:
     return rows
 
 
-def do_pass(action: str, name: str | None, sudo: bool = False, system: bool = False) -> None:
+def do_pass(action: str, name: str | None, sudo: bool = False, system: bool = False, move: bool = False) -> None:
     """qc pass ls | get | copy | set <server>."""
     from qc import clipboard, edit
 
@@ -151,6 +151,12 @@ def do_pass(action: str, name: str | None, sudo: bool = False, system: bool = Fa
         die(f"no server '{name}'" + (f"; similar: {', '.join(near)}" if near else ""))
     field = "sudo_password" if sudo else "password"
     try:
+        if action in ("mine", "share"):
+            data = decrypt_if_locked(data, [name])
+            msg = edit.make_mine(data, name, move) if action == "mine" else edit.make_system(data, name)
+            vault.commit(f"qc: {name} made {'mine' if action == 'mine' else 'shared'}")
+            print("✓ " + msg)
+            return
         if action == "set":
             h = data.hosts[name]
             scope = "system" if system else edit.default_scope(h, field)
@@ -711,8 +717,9 @@ def main() -> None:
     sub.add_parser("logout", help="stop using the account on this computer")
     sub.add_parser("whoami", help="the account of this computer, access to the team's key, the git filter")
     pw = sub.add_parser("pass", help="passwords of servers: ls | get | copy | set <server>")
-    pw.add_argument("action", nargs="?", default="ls", choices=["ls", "get", "copy", "set"])
+    pw.add_argument("action", nargs="?", default="ls", choices=["ls", "get", "copy", "set", "mine", "share"])
     pw.add_argument("name", nargs="?", help="server")
+    pw.add_argument("--move", action="store_true", help="mine: remove them from the team's file too")
     pw.add_argument("--sudo", action="store_true", help="the sudo password instead of the login password")
     pw.add_argument("--system", action="store_true", help="set: write into the team's file (otherwise where the "
                                                           "current one is, or your own file)")
@@ -766,7 +773,7 @@ def main() -> None:
     elif args.cmd == "whoami":
         do_whoami()
     elif args.cmd == "pass":
-        do_pass(args.action, args.name, args.sudo, args.system)
+        do_pass(args.action, args.name, args.sudo, args.system, args.move)
     elif args.cmd == "passwd":
         do_passwd()
     elif args.cmd in ("system", "shared"):

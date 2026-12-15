@@ -163,3 +163,15 @@ def sections(text: str) -> list[tuple[str, str]]:
     for k, (s, name) in enumerate(marks):
         out.append((name, text[s:marks[k + 1][0] if k + 1 < len(marks) else len(text)]))
     return out
+
+
+def drop_empty_section(text: str, server: str) -> str:
+    """Remove [hosts.<server>] if nothing but blank lines and comments is left in it."""
+    for srv, s, e in tables(text):
+        if srv != server:
+            continue
+        body = text[s:e].splitlines()[1:]
+        if all(not ln.strip() or ln.lstrip().startswith("#") for ln in body):
+            return (text[:s].rstrip("\n") + "\n\n" + text[e:].lstrip("\n")).strip("\n") + "\n" \
+                if (text[:s].strip() or text[e:].strip()) else ""
+    return text
