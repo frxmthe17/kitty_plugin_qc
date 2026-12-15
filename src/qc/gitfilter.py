@@ -161,7 +161,7 @@ def clean_text(rel: str, text: str, root: Path) -> str:
     todo = [a for a in hosttext.scan(text)
             if a.key in hosttext.SECRETS and not (a.value in (None, "") or hosttext.is_armored(a.value))]
     if not todo:
-        return text
+        return assert_no_plain(rel, text)
     ctx = context(rel, text, root)
     cache, new = cache_load(root), {}
     out = text
@@ -176,8 +176,36 @@ def clean_text(rel: str, text: str, root: Path) -> str:
                                      "user": info[2], "value": a.value})
             new[key] = cipher
         out = hosttext.replace_value(out, a, hosttext.armored_value(cipher))
+    assert_no_plain(rel, out)
     cache_put(root, new)
     return out
+
+
+def assert_no_plain(rel: str, text: str) -> str:
+    """The safety net of clean: a password the filter did not encrypt (at the top of the file, in an inline table
+    `hosts.x = { password = … }`, a quoted key…) stops the commit instead of going to git in plain text."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise FilterError(f"not valid TOML: {e}") from None
+    left: list[str] = []
+
+    def walk(node, path: str) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                here = f"{path}.{k}" if path else str(k)
+                if str(k).lower() in hosttext.SECRETS and isinstance(v, str) and v and not hosttext.is_armored(v):
+                    left.append(here)
+                walk(v, here)
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, f"{path}[{i}]")
+
+    walk(doc, "")
+    if left:
+        raise FilterError(f"{', '.join(left)}: a password outside a plain `[hosts.<name>]` entry "
+                          "(write it as `password = \"…\"` under [hosts.<name>])")
+    return text
 
 
 def encrypt(scope: str, payload: dict) -> str:
@@ -311,6 +339,12 @@ def install(root: Path) -> list[str]:
     if add:
         f.write_text(text + ("" if not text or text.endswith("\n") else "\n") + "\n".join(add) + "\n")
         done.append(".gitattributes")
+    try:
+        if root.stat().st_mode & 0o077:
+            root.chmod(0o700)  # passwords are plain text in the working tree: the data folder is only yours
+            done.append(f"{root} → 700")
+    except OSError:
+        pass
     prog = " ".join(shlex.quote(p) for p in program())
     want = {"clean": f"{prog} clean %f", "smudge": f"{prog} smudge %f", "required": "true"}
     for k, v in want.items():

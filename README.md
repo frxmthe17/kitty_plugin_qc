@@ -62,7 +62,7 @@ The login and the password are right in the server's entry. What is shared and w
 [hosts.db]
 host = "10.0.0.20"
 port = 22
-user = "dreamlab"
+user = "deploy"
 password = "abc"            # plain text in the file on your disk; in git — encrypted (see below)
 sudo_password = "abc"       # typed at a sudo prompt by `qc deploy`
 # identity = "~/.ssh/id_ed25519"
