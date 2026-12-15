@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from qc import account, askpass, client, config, creds, install, migrate, paths, ports, settings, sshgen, sync, vault
+from qc import account, askpass, client, config, gitfilter, hosttext, install, migrate, paths, ports, settings, sshgen, sync, vault
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -33,25 +33,32 @@ def do_ssh(name: str, extra: list[str]) -> None:
     print(f"qc: {name} — " + " → ".join(config.route(data, name))
           + (f"  (logins of account {who})" if who else "  (not logged in to an account: ssh's default login)"),
           file=sys.stderr)
+    data = decrypt_if_locked(data, vault.host_chain(data, name))
     env = ssh_env(data, name)
     os.execvpe(paths.ssh_bin(), [paths.ssh_bin(), *sshgen.config_args(), name, *extra], env or os.environ)
 
 
 def ssh_env(data: config.Data, name: str) -> dict | None:
-    """Passwords on the way to the server → take them from the creds (qc-askpass). None — type them by hand."""
-    need = vault.chain_passwords(data, name)
-    if not need:
+    """Passwords on the way to the server → qc-askpass hands them to ssh. None — nothing saved, type them by hand."""
+    chain = vault.host_chain(data, name)
+    if not any(data.hosts[n].password for n in chain):
         return None
-    if not vault.initialized():
-        return None
+    return askpass.env(chain, secrets.token_hex(8))
+
+
+def decrypt_if_locked(data: config.Data, names: list[str]) -> config.Data:
+    """A password of these servers is still a cipher in its file (it came with a pull): unlock the vault — the daemon
+    decrypts the files — and read the data again."""
+    if not any(data.hosts[n].locked for n in names if n in data.hosts) or not vault.initialized():
+        return data
     try:
         client.ensure()
-        if not client.request("vault").get("unlocked") and not unlock_interactive():
-            return None
+        if client.request("vault").get("unlocked") or not unlock_interactive():
+            return data  # unlocked already: the cipher is not ours to open (no access, or the address changed)
     except client.DaemonDown as e:
         print(f"qc: {e} — type the password by hand", file=sys.stderr)
-        return None
-    return askpass.env(vault.host_chain(data, name), secrets.token_hex(8))
+        return data
+    return config.load()
 
 
 # ---------- passwords ----------
@@ -68,6 +75,8 @@ def unlock_interactive(tries: int = 3) -> bool:
             return False
         r = client.request("unlock", timeout=30, password=pw)
         if r.get("ok"):
+            if r.get("decrypted"):
+                print("qc: decrypted: " + ", ".join(r["decrypted"]), file=sys.stderr)
             return True
         print(f"qc: {r.get('error', 'error')}", file=sys.stderr)
     return False
@@ -86,27 +95,6 @@ def ask_new(what: str) -> str:
     return a
 
 
-def fetch_secret(ref: str) -> str:
-    """A cred's password: via the daemon (unlocking it if needed), or directly if the daemon is down."""
-    try:
-        client.ensure()
-        r = client.request("secret", name=ref)
-        if r.get("locked"):
-            if not unlock_interactive():
-                die("the vault is still locked")
-            r = client.request("secret", name=ref)
-        if not r.get("ok"):
-            die(r.get("error", "error"))
-        return r["secret"]
-    except client.DaemonDown:
-        try:
-            keys = vault.unlock_keys(getpass.getpass("qc: master password: "))
-            return creds.password(ref, keys)
-        except (vault.VaultError, creds.CredError) as e:
-            die(str(e))
-    return ""
-
-
 def ask_secret(what: str, optional: bool = False) -> str:
     """A new password, asked twice. optional — an empty answer means 'no password'."""
     try:
@@ -123,166 +111,138 @@ def ask_secret(what: str, optional: bool = False) -> str:
     return a
 
 
-def cred_table(data: config.Data, states: dict | None = None, rejected: dict | None = None) -> list[list[str]]:
-    shared = {c.name: c for c in data.creds if c.scope == creds.SHARED}
-    rows = [["name", "login", "where → servers", "source", "updated", "use", "⚠"]]
-    for c in sorted(data.creds, key=lambda c: (c.scope != creds.MINE, c.name)):
-        warn = creds.warnings(c, data.hosts, shared, (states or {}).get(c.ref), c.ref in (rejected or {}))
-        rows.append([c.name, c.user or "—", creds.where_text(c, data.hosts) or "—", creds.source_text(c),
-                     creds.show_ts(c.updated), c.use, ", ".join(warn)])
-    return rows
-
-
 def print_table(rows: list[list[str]]) -> None:
     w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
 
 
-def daemon_creds_state() -> tuple[dict, dict]:
-    """(verify() of every cred, rejected creds) from the daemon if it runs; unlocked only gives the first one."""
+def daemon_vault() -> tuple[dict, dict]:
+    """(vault state, servers whose saved password ssh refused) from the daemon; empty if it is down."""
     try:
         r = client.request("status", timeout=2)
-        return r.get("creds") or {}, r.get("rejected") or {}
+        return r.get("vault") or {}, r.get("rejected") or {}
     except (client.DaemonDown, OSError, ValueError):
         return {}, {}
 
 
-def do_cred(action: str, name: str | None, shared: bool = False, login: str | None = None,
-            where: str | None = None, use: str | None = None) -> None:
-    from qc import clipboard
+def pass_table(data: config.Data) -> list[list[str]]:
+    vinfo, rejected = daemon_vault()
+    rows = [["server", "login", "source", "password", "sudo", "⚠"]]
+    for h in sorted(data.hosts.values(), key=lambda h: (h.group, h.name)):
+        warn = config.password_warnings(h, vinfo, h.name in rejected)
+        rows.append([h.name, h.user or "—", h.cred_source if (h.user or h.password) else "—",
+                     "✓" if h.password else "—", "✓" if h.sudo_password else "—", "; ".join(warn)])
+    return rows
 
+
+def do_pass(action: str, name: str | None, sudo: bool = False, system: bool = False) -> None:
+    """qc pass ls | get | copy | set <server>."""
+    from qc import clipboard, edit
+
+    data = config.load()
+    if action == "ls":
+        print_table(pass_table(data))
+        return
+    if not name:
+        die(f"qc pass {action} <server>")
+    if name not in data.hosts:
+        near = [h for h in data.hosts if name.lower() in h.lower()]
+        die(f"no server '{name}'" + (f"; similar: {', '.join(near)}" if near else ""))
+    field = "sudo_password" if sudo else "password"
     try:
-        if action == "init":
-            die("passwords belong to an account now: qc login <login> (the first login creates it)")
-        if action == "passwd":
-            if not vault.initialized():
-                die("not logged in — qc login <login>")
-            old = getpass.getpass("current master password: ")
-            vault.change_master(old, ask_new("new master password"))
-            vault.commit("qc: master password changed")
-            print("✓ master password changed")
-            return
-        if action == "ls":
-            data = config.load()
-            if not data.creds:
-                print("no creds yet: qc cred add <name> (or the Creds tab, Ctrl+N)"
-                      + ("" if account.current() else " — not logged in: qc login <login>"))
-                return
-            states, rejected = daemon_creds_state()
-            print_table(cred_table(data, states, rejected))
-            return
-        if not name:
-            die(f"qc cred {action} <name>")
-        if action == "add":
-            scope = creds.SHARED if shared else creds.MINE
-            if scope == creds.MINE and not vault.initialized():
-                die("not logged in — qc login <login> (the first login creates the account)")
-            if shared and not vault.shared_initialized():
-                die("shared creds are not set up — qc shared init")
-            if creds.path_of(scope, name).exists():
-                die(f"cred '{scope}:{name}' already exists — qc cred set {name} changes its password")
-            user = login if login is not None else input("login: ").strip()
-            addr = where if where is not None else input("address (host:port): ").strip()
-            secret = ask_secret(f"password for '{name}'", optional=True)
-            c = creds.create(scope, name, user, [addr] if addr else [], secret or None, use=use or "login")
-            vault.commit(f"qc: cred {c.ref}")
-            print(f"✓ saved {c.ref}")
-            return
-        ref = creds.find(name).ref
         if action == "set":
-            creds.set_password(ref, ask_secret(f"new password for '{ref}'"))
-            vault.commit(f"qc: cred {ref} password changed")
-            print(f"✓ password of {ref} changed")
-        elif action == "rm":
-            if sys.stdin.isatty() and not _yes(f"delete the cred {ref}? (it stays in git history, encrypted)"):
-                return
-            creds.delete(ref)
-            vault.commit(f"qc: cred {ref} removed")
-            print(f"✓ removed {ref}")
-        elif action == "get":
-            print(fetch_secret(ref))
-        elif action == "copy":
+            h = data.hosts[name]
+            scope = "system" if system else edit.default_scope(h, field)
+            secret = ask_secret(f"new {'sudo ' if sudo else ''}password for '{name}' ({scope})")
+            msg = edit.set_secret(data, name, field, secret, scope)
+            vault.commit(f"qc: password of {name} changed")
+            print("✓ " + msg)
+            return
+        data = decrypt_if_locked(data, [name])
+        h = data.hosts[name]
+        secret = getattr(h, field)
+        if not secret:
+            if field in h.locked:
+                die("; ".join(config.password_warnings(h, daemon_vault()[0])) or "encrypted")
+            die(f"'{name}' has no {'sudo ' if sudo else ''}password — qc pass set {name}")
+        if action == "get":
+            print(secret)
+        else:
             seconds = int(settings.get("vault.clipboard_seconds") or 30)
-            clipboard.copy(fetch_secret(ref), seconds)
+            clipboard.copy(secret, seconds)
             print(f"✓ copied, the clipboard is cleared in {seconds} s")
-        elif action in ("take", "push", "refresh"):
-            done = cred_op(action, ref)
-            vault.commit(f"qc: cred {action} {ref}")
-            print(f"✓ {action}: {done}")
-    except (vault.VaultError, creds.CredError, clipboard.ClipboardError) as e:
+    except (edit.EditError, clipboard.ClipboardError, vault.VaultError) as e:
         die(str(e))
 
 
-def cred_op(op: str, ref: str, **extra) -> str:
-    """take / push / refresh / reseal — they need the unlocked keys, which live in the daemon."""
+def do_passwd() -> None:
     try:
-        client.ensure()
-        r = client.request("cred", timeout=30, op=op, ref=ref, **extra)
-        if r.get("locked"):
-            if not unlock_interactive():
-                die("the vault is still locked")
-            r = client.request("cred", timeout=30, op=op, ref=ref, **extra)
-    except client.DaemonDown as e:
+        if not vault.initialized():
+            die("not logged in — qc login <login>")
+        old = getpass.getpass("current master password: ")
+        vault.change_master(old, ask_new("new master password"))
+        vault.commit("qc: master password changed")
+        print("✓ master password changed")
+    except (EOFError, KeyboardInterrupt):
+        die("cancelled")
+    except vault.VaultError as e:
         die(str(e))
-    if not r.get("ok"):
-        die(r.get("error", "error"))
-    return r.get("ref") or ("changed" if r.get("changed") else "nothing to change")
 
 
-def do_shared(action: str, login: str | None) -> None:
+def do_system(action: str, login: str | None) -> None:
+    """qc system init | add <login> | rm <login> | ls — the team's key (users/system/secure)."""
     try:
         if action == "ls":
-            if not vault.shared_initialized():
-                print("shared creds are not set up — qc shared init")
+            if not vault.system_initialized():
+                print("the team's key is not set up — qc system init")
                 return
-            print("members (have a copy of the shared key): " + (", ".join(vault.shared_members()) or "—"))
+            print("members (have a copy of the team's key): " + (", ".join(vault.system_members()) or "—"))
             return
         if action == "init":
-            vault.shared_init()
-            vault.commit("qc: shared creds set up")
-            print(f"✓ the shared key is created, with a copy for {account.current()}. "
-                  "qc shared add <login> gives it to another member")
+            vault.system_init()
+            vault.commit("qc: the team's key set up")
+            print(f"✓ the team's key is created, with a copy for {account.current()}. "
+                  "qc system add <login> gives it to another member")
             return
         if not login:
-            die(f"qc shared {action} <login>")
+            die(f"qc system {action} <login>")
         login = account.check_login(login)
         if action == "add":
-            if not vault.shared_initialized():
-                die("shared creds are not set up — qc shared init")
+            if not vault.system_initialized():
+                die("the team's key is not set up — qc system init")
             vault.member_recipient(login)  # fails early if there is no such account
             ident = vault.unlock(getpass.getpass(f"qc: master password of '{account.current()}': "))
-            sid = vault.shared_unlock(ident)
+            sid = vault.system_unlock(ident)
             if sid is None:
-                die("you have no copy of the shared key yourself — ask a member to run qc shared add "
+                die("you have no copy of the team's key yourself — ask a member to run qc system add "
                     f"{account.current()}")
-            vault.shared_add(login, sid)
-            vault.commit(f"qc: shared key for {login}")
-            print(f"✓ {login} can read the shared creds (after the next qc sync and an unlock)")
+            vault.system_add(login, sid)
+            vault.commit(f"qc: the team's key for {login}")
+            print(f"✓ {login} can read the team's passwords (after the next qc sync and an unlock)")
         elif action == "rm":
-            vault.shared_remove(login)
-            vault.commit(f"qc: shared key of {login} removed")
-            print(f"✓ the copy of the shared key for {login} is deleted.\n"
-                  "  He may already have the key: for real protection change the shared key and the passwords "
-                  "of the shared creds (a new `shared/secure/recipient.txt`, qc shared init after removing "
-                  "the old files, and re-enter the passwords).")
+            vault.system_remove(login)
+            vault.commit(f"qc: the team's key of {login} removed")
+            print(f"✓ the copy of the team's key for {login} is deleted.\n"
+                  "  He may already have the key: for real protection change the key (qc system init after removing "
+                  "users/system/secure) and the passwords in ssh/*.toml.")
     except (EOFError, KeyboardInterrupt):
         die("cancelled")
     except (vault.VaultError, account.AccountError) as e:
         die(str(e))
 
 
-def do_login(name: str | None, import_legacy: bool) -> None:
+def do_login(name: str | None) -> None:
     """qc login <login>: the first time creates the account (new master password), afterwards logs in to it
     (its master password) — on any computer where the data repo is synced."""
     try:
-        _do_login(name, import_legacy)
+        _do_login(name)
     except (EOFError, KeyboardInterrupt):
         print()
         die("cancelled")
 
 
-def _do_login(name: str | None, import_legacy: bool) -> None:
+def _do_login(name: str | None) -> None:
     try:
         if not name:
             name = input("login: ")
@@ -301,21 +261,11 @@ def _do_login(name: str | None, import_legacy: bool) -> None:
             pw = ask_new("new master password")
             account.create(name, pw)
             print(f"✓ account {name} created: {account.account_dir(name)}")
-        _relock(pw)
-        moved = account.absorb()
-        if moved:
-            print("✓ shared ssh/ files:\n  " + "\n  ".join(moved))
-        if import_legacy or (account.legacy_exists() and _yes("copy passwords from the old shared vault (~/qc/secure)?")):
-            if not account.legacy_exists():
-                die("no old shared vault (~/qc/secure/identity.age)")
-            old = getpass.getpass("qc: master password of the OLD shared vault: ")
-            try:
-                made = account.import_legacy(old)
-            except (vault.VaultError, migrate.MigrateError, creds.CredError) as e:
-                die(str(e))
-            print(f"✓ from the old shared vault: {len(made)} item(s)")
-            for m in made:
-                print(f"  {m}")
+        if sync.is_repo():
+            done = gitfilter.install(paths.data_dir())
+            if done:
+                print("✓ git filter installed: " + ", ".join(done))
+        _relock(pw)  # unlocks in the daemon, which decrypts the files that came with git
         sync.commit_local(f"qc: account {name}")
         sshgen.write(config.load())
     except account.AccountError as e:
@@ -357,7 +307,8 @@ def do_lock(lock: bool) -> None:
             client.request("lock")
             print("✓ vault locked")
         elif client.request("vault").get("unlocked"):
-            print("vault is already unlocked")
+            done = client.request("relay", timeout=30).get("files") or []
+            print("vault is already unlocked" + (f"; decrypted: {', '.join(done)}" if done else ""))
         elif unlock_interactive():
             print("✓ vault unlocked")
         else:
@@ -411,15 +362,16 @@ def type_password(t: dict) -> None:
 
 
 def offer_save(items: list[dict]) -> None:
-    """Typed passwords that worked: save them in a cred?"""
+    """Typed passwords that worked: save them in the server's entry?"""
     from qc import edit
 
     data = config.load()
     for it in items:
-        if not it.get("server") or not sys.stdin.isatty():
+        if not it.get("server") or not sys.stdin.isatty() or it["server"] not in data.hosts:
             continue
+        scope = edit.default_scope(data.hosts[it["server"]])
         verb = "Update the saved password" if it["update"] else "Save the password"
-        where = f"in the cred {it['cred']}" if it.get("cred") else "in a new cred of yours"
+        where = "in the team's file (everybody gets it)" if scope == "system" else "in your own file"
         try:
             ans = input(f"{verb} for {it['login']} ({it['server']}) {where}? [Y/n] ")
         except (EOFError, KeyboardInterrupt):
@@ -428,13 +380,10 @@ def offer_save(items: list[dict]) -> None:
         if ans.strip().lower() in ("n", "no"):
             continue
         try:
-            if not it.get("cred") and not vault.initialized():
-                print("qc: not logged in — qc login <login>, then save it again", file=sys.stderr)
-                return
-            msg = edit.remember_password(data, it["server"], it["secret"], it["login"])
+            msg = edit.set_secret(data, it["server"], "password", it["secret"], scope)
             vault.commit("qc: password saved")
             print("✓ " + msg)
-        except (vault.VaultError, creds.CredError) as e:
+        except (vault.VaultError, edit.EditError) as e:
             print(f"qc: {e}", file=sys.stderr)
 
 
@@ -500,7 +449,7 @@ def do_deploy(name: str | None, wait: bool) -> None:
             print(f"{d.name:<{w}}  {d.title}  ({len(d.steps)} steps: {where})")
         return
     try:
-        code = deploy.run(name, ssh_env, fetch_secret)
+        code = deploy.run(name, ssh_env, decrypt_if_locked)
     except deploy.DeployError as e:
         print(f"qc: {e}", file=sys.stderr)
         code = 1
@@ -536,6 +485,9 @@ def do_check() -> int:
         if not ports.port_free(bind, port):
             issues.append(config.Issue("warning", f"{ports.endpoint(bind, port)} is busy now: "
                                                   f"{ports.owner(port, bind)}"))
+    if sync.is_repo() and not gitfilter.installed(paths.data_dir()):
+        issues.append(config.Issue("error", "the git filter is not installed (qc setup / qc login): passwords "
+                                            "would go to git as plain text"))
     if not sshgen.include_installed():
         issues.append(config.Issue("warning", "~/.ssh/config has no Include: `qc setup` will add it"))
     for i in issues:
@@ -553,16 +505,21 @@ def do_whoami() -> None:
     if not account.exists(who):
         print(f"qc: but {account.account_dir(who)} has no key — qc sync, or qc login {who} to create it")
         return
-    mine = len(creds.load_dir(creds.mine_dir(who), creds.MINE))
-    print(f"creds: {mine} yours, {len(creds.load_dir(creds.shared_dir(), creds.SHARED))} shared")
-    if not vault.shared_initialized():
-        print("shared: not set up — qc shared init (the first member creates the key)")
-    elif vault.shared_access(who):
-        print("shared: access (a copy of the shared key is encrypted to you; members: "
-              + ", ".join(vault.shared_members()) + ")")
+    data = config.load()
+    mine = sum(1 for h in data.hosts.values() if h.cred_source == "mine")
+    print(f"servers: {len(data.hosts)}, with your own login or password: {mine}")
+    if not vault.system_initialized():
+        print("system: not set up — qc system init (the first member creates the team's key)")
+    elif vault.system_access(who):
+        print("system: access (a copy of the team's key is encrypted to you; members: "
+              + ", ".join(vault.system_members()) + ")")
     else:
-        print(f"shared: no access — ask a member to run: qc shared add {who}  "
-              f"(members: {', '.join(vault.shared_members()) or '—'})")
+        print(f"system: no access — ask a member to run: qc system add {who}  "
+              f"(members: {', '.join(vault.system_members()) or '—'})")
+    vinfo = daemon_vault()[0]
+    print("vault: " + ("unlocked" if vinfo.get("unlocked") else "locked — qc unlock"))
+    print("git filter: " + ("installed" if gitfilter.installed(paths.data_dir()) else
+                            "NOT installed — qc setup (without it passwords would be committed as plain text)"))
 
 
 def do_status() -> None:
@@ -623,12 +580,9 @@ def do_edit(what: str | None) -> None:
         die(str(e))
     while True:
         before = edit.snapshot(files)
-        cred_before = edit.cred_snapshot(files)
         subprocess.run(cmd)
         if what and edit.snapshot(files) == before:
             return
-        for ref in edit.creds_to_reseal(cred_before):
-            reseal_cli(ref)
         r = edit.after_edit([f for f in files if f.is_file()] or files, f"qc: edit {what or 'manually'}")
         for n in r.notes:
             print(f"qc: {n}")
@@ -645,25 +599,6 @@ def do_edit(what: str | None) -> None:
         if ans in ("n", "no"):
             sys.exit(1)
         cmd = edit.editor_cmd([r.file] if r.file else files, r.line or line)
-
-
-def reseal_cli(ref: str) -> None:
-    """A cred's plain part was edited by hand: its encrypted copy is refreshed (needs the keys)."""
-    try:
-        client.ensure()
-        r = client.request("cred", timeout=30, op="reseal", ref=ref)
-        if r.get("locked") and unlock_interactive():
-            r = client.request("cred", timeout=30, op="reseal", ref=ref)
-    except client.DaemonDown as e:
-        print(f"qc: {ref}: {e} — the password is not given out until it is confirmed", file=sys.stderr)
-        return
-    if r.get("ok"):
-        if r.get("changed"):
-            print(f"✓ {ref}: the encrypted part updated to match the file")
-    elif r.get("locked"):
-        print(f"qc: {ref}: still locked — open the cred in the Creds tab and confirm (Ctrl+S)", file=sys.stderr)
-    else:
-        print(f"qc: {ref}: {r.get('error', 'error')}", file=sys.stderr)
 
 
 def popup_menu() -> tuple[tuple | None, bool]:
@@ -773,25 +708,26 @@ def main() -> None:
 
     lg = sub.add_parser("login", help="log in to your account (the first time it is created): logins and passwords")
     lg.add_argument("name", nargs="?")
-    lg.add_argument("--import-legacy", action="store_true", help="copy passwords from the old shared ~/qc/secure")
     sub.add_parser("logout", help="stop using the account on this computer")
-    sub.add_parser("whoami", help="the account of this computer")
-    cred_actions = ["ls", "add", "set", "rm", "get", "copy", "take", "push", "refresh", "init", "passwd"]
-    for cname, chelp in (("cred", "creds (login + password + where it fits): ls | add | set | rm | get | copy | "
-                                  "take | push | refresh | passwd"),
-                         ("pass", "alias of qc cred")):
-        pw = sub.add_parser(cname, help=chelp)
-        pw.add_argument("action", nargs="?", default="ls", choices=cred_actions)
-        pw.add_argument("name", nargs="?")
-        pw.add_argument("--shared", action="store_true", help="add: a shared cred (for the whole team)")
-        pw.add_argument("--login", help="add: the login (otherwise asked)")
-        pw.add_argument("--where", help="add: host:port it fits (otherwise asked)")
-        pw.add_argument("--use", choices=["login", "sudo", "both"], help="add: what it is for (login by default)")
-    sh = sub.add_parser("shared", help="the team's shared creds: init | add <login> | rm <login> | ls")
-    sh.add_argument("action", choices=["init", "add", "rm", "ls"])
-    sh.add_argument("login", nargs="?")
-    mg = sub.add_parser("migrate", help="old users/<login>/hosts.toml + secure/*.age → creds")
-    mg.add_argument("--cleanup", action="store_true", help="remove the old files after checking the result")
+    sub.add_parser("whoami", help="the account of this computer, access to the team's key, the git filter")
+    pw = sub.add_parser("pass", help="passwords of servers: ls | get | copy | set <server>")
+    pw.add_argument("action", nargs="?", default="ls", choices=["ls", "get", "copy", "set"])
+    pw.add_argument("name", nargs="?", help="server")
+    pw.add_argument("--sudo", action="store_true", help="the sudo password instead of the login password")
+    pw.add_argument("--system", action="store_true", help="set: write into the team's file (otherwise where the "
+                                                          "current one is, or your own file)")
+    sub.add_parser("passwd", help="change the master password of your account")
+    for sname in ("system", "shared"):
+        sh = sub.add_parser(sname, help="the team's key (users/system/secure): init | add <login> | rm <login> | ls"
+                                        + ("" if sname == "system" else " — alias of qc system"))
+        sh.add_argument("action", choices=["init", "add", "rm", "ls"])
+        sh.add_argument("login", nargs="?")
+    mg = sub.add_parser("migrate", help="Creds v2 (users/<login>/creds, shared/creds) → logins and passwords in "
+                                        "the servers' files")
+    mg.add_argument("--mine", help="v2 creds of yours (comma-separated names) that go to your own users/<login>/hosts.toml; "
+                                   "all the others go to the team's ssh/ files")
+    mg.add_argument("--cleanup", action="store_true", help="remove the v2 creds after checking the result")
+    mg.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     sub.add_parser("unlock", help="unlock the password vault (asks the master password)")
     sub.add_parser("lock", help="lock the password vault")
 
@@ -824,19 +760,21 @@ def main() -> None:
     elif args.cmd == "deploy":
         do_deploy(args.name, args.wait)
     elif args.cmd == "login":
-        do_login(args.name, args.import_legacy)
+        do_login(args.name)
     elif args.cmd == "logout":
         do_logout()
     elif args.cmd == "whoami":
         do_whoami()
-    elif args.cmd in ("cred", "pass"):
-        do_cred(args.action, args.name, args.shared, args.login, args.where, args.use)
-    elif args.cmd == "shared":
-        do_shared(args.action, args.login)
+    elif args.cmd == "pass":
+        do_pass(args.action, args.name, args.sudo, args.system)
+    elif args.cmd == "passwd":
+        do_passwd()
+    elif args.cmd in ("system", "shared"):
+        do_system(args.action, args.login)
     elif args.cmd == "migrate":
         try:
-            migrate.run(args.cleanup)
-        except (migrate.MigrateError, creds.CredError, vault.VaultError, account.AccountError) as e:
+            migrate.run(args.cleanup, [n for n in (args.mine or "").split(",") if n.strip()], args.yes)
+        except (migrate.MigrateError, vault.VaultError, account.AccountError) as e:
             die(str(e))
     elif args.cmd in ("unlock", "lock"):
         do_lock(args.cmd == "lock")

@@ -1,17 +1,21 @@
-"""`qc migrate`: the account's old format (users/<login>/hosts.toml + secure/<entry>.age) → creds.
+"""`qc migrate`: "Creds v2" (users/<login>/creds/*.toml, shared/creds/*.toml, shared/secure/) → "Connections v3"
+(the login and password right in the server's entry; your own ones in users/<login>/hosts.toml; users/system/secure/).
 
-Servers that share a login, a password entry and an address become one cred; a cred whose address also serves
-other logins is narrowed with `servers`. The old files are left in place until `qc migrate --cleanup`.
-Running it again changes nothing (a cred that already exists is skipped).
+For every server the v2 cred that fits it (yours first, then a shared one) is read and decrypted (the master password
+is asked). By default everything goes to the team's file ssh/*.toml; the creds named in `--mine name1,name2` go to
+your own users/<login>/hosts.toml. The plan is shown as a table and confirmed; the files are edited as text (comments
+stay); the filter (gitfilter.py) is installed and the result committed — in git the passwords are ciphers.
+Running it again changes nothing. The old files are removed with `qc migrate --cleanup` after checking.
 """
 from __future__ import annotations
 
 import getpass
+import json
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from qc import account, config, creds, paths, vault
+from qc import account, config, gitfilter, hosttext, paths, sync, vault
 
 
 class MigrateError(Exception):
@@ -19,237 +23,291 @@ class MigrateError(Exception):
 
 
 @dataclass
-class Planned:
+class V2:
     name: str
-    user: str
-    use: str
-    entry: str | None
-    identity: str
-    servers: list[str] = field(default_factory=list)
+    scope: str  # mine | shared
+    user: str = ""
     where: list[str] = field(default_factory=list)
-    narrow: bool = False  # written with servers = [...]
+    servers: list[str] = field(default_factory=list)
+    use: str = "login"
+    identity: str = ""
+    password: str = ""  # a cipher, or plain text typed into the file
+    file: Path | None = None
 
 
-def legacy_hosts(login: str) -> tuple[dict[str, dict[str, str]], list[str]]:
-    """{server: {field: value}} from users/<login>/hosts.toml."""
-    path = account.hosts_file(login)
-    if not path.is_file():
-        return {}, []
-    try:
-        with path.open("rb") as f:
-            doc = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError) as e:
-        raise MigrateError(f"{path}: cannot be read: {e}") from None
-    out = {}
-    for name, h in (doc.get("hosts") or {}).items():
-        if isinstance(h, dict):
-            out[str(name)] = {k: str(v) for k, v in h.items() if k in account.CRED_FIELDS and v not in (None, "")}
-    return out, []
+def norm_addr(s: str) -> str:
+    s = str(s).strip()
+    host, sep, port = s.rpartition(":")
+    return s if sep and host and port.isdigit() else f"{s}:22"
 
 
-def plan(old: dict[str, dict[str, str]], addr: dict[str, str]) -> tuple[list[Planned], list[str]]:
-    """Group the servers' old fields into creds. addr — {server: host:port}. → (creds, notes)."""
-    notes: list[str] = []
-    groups: dict[tuple, list[str]] = {}
-    for server, f in sorted(old.items()):
-        if server not in addr:
-            notes.append(f"server '{server}' (in the old hosts.toml) is not in ssh/ — skipped")
-            continue
-        user, pw, sp, ident = f.get("user", ""), f.get("password"), f.get("sudo_password"), f.get("identity", "")
-        # a cred without a password is per address (the same login on two machines is two creds: a password set
-        # for one must not apply to the other); one password entry is one password, so it may span addresses
-        here = addr[server]
-        if sp and sp == pw:
-            groups.setdefault((user, pw, "both", ident, ""), []).append(server)
-            continue
-        if user or pw or ident:
-            groups.setdefault((user, pw, "login", ident, "" if pw else here), []).append(server)
-        if sp:
-            groups.setdefault((user, sp, "sudo", "", ""), []).append(server)
+def read_dir(d: Path, scope: str) -> list[V2]:
+    out = []
+    for p in sorted(d.glob("*.toml")) if d.is_dir() else []:
+        try:
+            doc = tomllib.loads(p.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise MigrateError(f"{p}: cannot be read: {e}") from None
 
-    # an address that serves several logins (or sudo passwords): those creds are narrowed to their servers
-    narrow: set[tuple] = set()
-    for kind in ("login", "sudo"):
-        by_addr: dict[str, set[tuple]] = {}
-        for key, servers in groups.items():
-            if kind in (("login", "sudo") if key[2] == "both" else (key[2],)):
-                for s in servers:
-                    by_addr.setdefault(addr[s], set()).add(key)
-        for keys in by_addr.values():
-            if len(keys) > 1:
-                narrow |= keys
+        def strings(k: str) -> list[str]:
+            v = doc.get(k)
+            return [v] if isinstance(v, str) else [str(x) for x in (v or [])]
 
-    out: list[Planned] = []
-    taken: set[str] = set()
-    for key in sorted(groups, key=lambda k: (k[1] or groups[k][0], k[2], k[0], k[3])):
-        user, entry, use, ident, _ = key
-        servers = groups[key]
-        base = entry or servers[0]
-        cands = [base] + ([f"{base}-sudo"] if use == "sudo" else []) + [f"{base}-{n}" for n in range(2, 99)]
-        name = next(c for c in cands if c not in taken)
-        taken.add(name)
-        where = list(dict.fromkeys(addr[s] for s in servers))
-        out.append(Planned(name=name, user=user, use=use, entry=entry, identity=ident,
-                           servers=servers if key in narrow else [], where=where, narrow=key in narrow))
-    return out, notes
+        out.append(V2(name=p.stem, scope=scope, user=str(doc.get("user") or ""), where=strings("where"),
+                      servers=strings("servers"), use=str(doc.get("use") or "login"),
+                      identity=str(doc.get("identity") or ""), password=str(doc.get("password") or ""), file=p))
+    return out
 
 
-def _read_entry(src: Path, entry: str, ident) -> str | None:
-    path = src / f"{entry}.age"
-    if not (vault.NAME_RE.match(entry) and path.is_file()):
-        return None
+def old_dirs(login: str) -> tuple[Path, Path]:
+    return account.account_dir(login) / "creds", paths.data_dir() / "shared" / "creds"
+
+
+def old_shared_secure() -> Path:
+    return paths.data_dir() / "shared" / "secure"
+
+
+def fits(c: V2, name: str, addr: str) -> bool:
+    return addr in {norm_addr(w) for w in c.where} and (not c.servers or name in c.servers)
+
+
+def kinds(c: V2) -> tuple[str, ...]:
+    return ("login", "sudo") if c.use == "both" else (c.use,)
+
+
+def secret_of(c: V2, idents: dict) -> str:
+    """The password of a v2 cred in the clear ("" — none)."""
+    if not c.password:
+        return ""
+    if not hosttext.is_armored(c.password):
+        return c.password
+    ident = idents.get(c.scope)
+    if ident is None:
+        raise MigrateError(f"cred '{c.scope}:{c.name}' is encrypted to the team's key and you have no copy of it")
     pyrage = vault._pyrage()
     try:
-        return pyrage.decrypt(path.read_bytes(), [ident]).decode()
-    except pyrage.DecryptError:
-        raise MigrateError(f"password '{entry}' is encrypted with another key (not this account's)") from None
+        return str(json.loads(pyrage.decrypt(c.password.encode(), [ident]).decode()).get("password", ""))
+    except (pyrage.DecryptError, ValueError):
+        raise MigrateError(f"cred '{c.scope}:{c.name}' cannot be decrypted with your keys") from None
 
 
 @dataclass
 class Row:
-    name: str
-    user: str
-    where: str
-    use: str
-    password: str
-    servers: str
-    state: str  # created | exists
+    server: str
+    user: str = ""
+    identity: str = ""
+    password: str = ""
+    sudo: str = ""
+    dest: dict[str, str] = field(default_factory=dict)  # field → "system" | "mine"
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def where(self) -> str:
+        return "+".join(sorted(set(self.dest.values()))) or "—"
 
 
-def convert(login: str, old: dict[str, dict[str, str]], addr: dict[str, str], src: Path | None, ident,
-            notes: list[str]) -> list[Row]:
-    """Write the creds (needs the current account to be `login`). src/ident — where the passwords are read from."""
-    planned, extra = plan(old, addr)
-    notes += extra
-    rows: list[Row] = []
-    for p in planned:
-        secret = None
-        if p.entry:
-            if src is not None and ident is not None:
-                secret = _read_entry(src, p.entry, ident)
-            if secret is None:
-                notes.append(f"cred '{p.name}': password '{p.entry}' is not in the old vault — "
-                             "the cred has no password (Ctrl+P in Creds adds it)")
-        path = creds.path_of(creds.MINE, p.name)
-        state, has = "created", bool(secret)
-        if path.exists():
-            cur = creds.read_file(path, creds.MINE)
-            if (cur.user, sorted(cur.where), sorted(cur.servers), cur.use, cur.identity) != \
-                    (p.user, sorted(p.where), sorted(p.servers), p.use, p.identity):
-                notes.append(f"cred '{p.name}' already exists with other contents — left as it is")
-            state, has = "exists", cur.has_password
-        else:
-            creds.create(creds.MINE, p.name, p.user, p.where, secret, use=p.use, servers=p.servers,
-                         identity=p.identity)
-        rows.append(Row(p.name, p.user, ", ".join(p.where), p.use, "yes" if has else "no",
-                        ", ".join(p.servers or [s for s, a in addr.items() if a in p.where]) or "—", state))
+def plan(data: config.Data, mine_creds: list[V2], shared_creds: list[V2], mine_names: set[str],
+         idents: dict, login: str) -> list[Row]:
+    rows = []
+    for h in data.hosts.values():
+        addr = f"{h.host}:{h.port or 22}"
+        row = Row(h.name)
+        for kind in ("login", "sudo"):
+            pick = None
+            for tier in (mine_creds, shared_creds):
+                fit = sorted((c for c in tier if kind in kinds(c) and fits(c, h.name, addr)), key=lambda c: c.name)
+                if fit:
+                    pick = fit[0]
+                    break
+            if pick is None:
+                continue
+            dest = "mine" if pick.name in mine_names else "system"
+            if kind == "login":
+                row.user, row.identity = pick.user, pick.identity
+                row.password = secret_of(pick, idents)
+                for k, v in (("user", row.user), ("identity", row.identity), ("password", row.password)):
+                    if v:
+                        row.dest[k] = dest
+            else:
+                row.sudo = secret_of(pick, idents)
+                if row.sudo:
+                    row.dest["sudo_password"] = dest
+                if not row.user and pick.user and "user" not in row.dest:
+                    row.user, row.dest["user"] = pick.user, dest
+        if row.dest:
+            rows.append(row)
     return rows
 
 
+def _target(row: Row, k: str) -> tuple[str, str]:
+    return {"user": row.user, "identity": row.identity, "password": row.password, "sudo_password": row.sudo}[k], \
+        row.dest[k]
+
+
+def apply(rows: list[Row], data: config.Data, login: str) -> list[str]:
+    """Write the plan into the files as text. → the files that changed."""
+    base = paths.data_dir()
+    texts: dict[Path, str] = {}
+    changed: set[Path] = set()
+    for row in rows:
+        h = data.hosts[row.server]
+        for k in row.dest:
+            value, dest = _target(row, k)
+            path = base / h.file if dest == "system" else account.hosts_file(login)
+            text = texts.get(path)
+            if text is None:
+                text = texts[path] = path.read_text() if path.exists() else ""
+            have = hosttext.values(text).get(row.server, {}).get(k)
+            if have == value:
+                continue
+            if have not in (None, "") and not hosttext.is_armored(have):
+                row.notes.append(f"{k}: the file already has another value — kept")
+                continue
+            texts[path] = hosttext.set_field(text, row.server, k, value)
+            changed.add(path)
+    for path in sorted(changed):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(texts[path])
+    return [str(p.relative_to(base)) for p in sorted(changed)]
+
+
+def would_change(rows: list[Row], data: config.Data, login: str) -> bool:
+    """Without writing: does the plan differ from what the files hold?"""
+    base = paths.data_dir()
+    for row in rows:
+        h = data.hosts[row.server]
+        for k in row.dest:
+            value, dest = _target(row, k)
+            path = base / h.file if dest == "system" else account.hosts_file(login)
+            text = path.read_text() if path.exists() else ""
+            have = hosttext.values(text).get(row.server, {}).get(k)
+            if have != value and (have in (None, "") or hosttext.is_armored(have)):
+                return True
+    return False
+
+
 def print_rows(rows: list[Row]) -> None:
-    head = ("cred", "user", "where", "use", "password", "servers", "")
-    table = [head] + [(r.name, r.user or "—", r.where, r.use, r.password, r.servers, r.state) for r in rows]
+    head = ("server", "login", "password", "sudo", "goes to")
+    table = [head] + [(r.server, r.user or "—", "yes" if r.password else "—", "yes" if r.sudo else "—", r.where)
+                      for r in rows]
     w = [max(len(str(row[i])) for row in table) for i in range(len(head))]
     for row in table:
         print("  ".join(str(c).ljust(w[i]) for i, c in enumerate(row)).rstrip())
 
 
-def _addresses(data: config.Data) -> dict[str, str]:
-    return {n: creds.addr_of(h) for n, h in data.hosts.items()}
+def _yes(question: str) -> bool:
+    try:
+        return input(f"qc: {question} [y/N] ").strip().lower() in ("y", "yes", "д", "да")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
 
 
-def run(cleanup: bool = False) -> None:
-    """The command `qc migrate [--cleanup]`."""
-    from qc import sync
+def move_system_key() -> bool:
+    """shared/secure → users/system/secure (git mv). True — moved."""
+    src, dst = old_shared_secure(), vault.system_secure()
+    if not src.is_dir() or dst.exists():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tracked = sync.git("ls-files", "--", "shared/secure", check=False).stdout.strip()
+    if tracked:
+        sync.git("mv", "shared/secure", str(dst.relative_to(paths.data_dir())))
+    else:
+        src.rename(dst)
+    shared = paths.data_dir() / "shared"
+    try:
+        shared.rmdir()  # only if it is empty now
+    except OSError:
+        pass
+    return True
 
+
+def run(cleanup: bool = False, mine: list[str] | None = None, yes: bool = False) -> None:
+    """The command `qc migrate [--mine name1,name2] [--cleanup] [--yes]`."""
     login = account.current()
     if not login:
         raise MigrateError("not logged in — qc login <login>")
+    mine_dir, shared_dir = old_dirs(login)
     if cleanup:
-        return _cleanup(login)
-    old, _ = legacy_hosts(login)
-    secdir = account.secure_dir(login)
-    entries = sorted({e for f in old.values() for e in (f.get("password"), f.get("sudo_password")) if e})
-    have = [e for e in entries if (secdir / f"{e}.age").is_file()]
-    ident = None
-    if have:
+        return _cleanup(mine_dir, shared_dir)
+    mine_creds, shared_creds = read_dir(mine_dir, "mine"), read_dir(shared_dir, "shared")
+    if not (mine_creds or shared_creds):
+        print("nothing to migrate: no v2 creds (users/%s/creds, shared/creds)" % login)
+        return
+    names = {c.name for c in mine_creds}
+    unknown = [n for n in (mine or []) if n not in names]
+    if unknown:
+        raise MigrateError(f"--mine: no such cred of yours: {', '.join(unknown)} (yours: {', '.join(sorted(names))})")
+    idents: dict = {}
+    if any(hosttext.is_armored(c.password) for c in mine_creds + shared_creds):
         try:
-            ident = vault.unlock(getpass.getpass(f"qc: master password of '{login}': "), secdir)
+            master = getpass.getpass(f"qc: master password of '{login}': ")
         except (EOFError, KeyboardInterrupt):
             raise MigrateError("cancelled") from None
+        try:
+            idents["mine"] = vault.unlock(master)
         except vault.VaultError as e:
             raise MigrateError(str(e)) from None
-    if not old:
-        print(f"nothing to convert: {account.hosts_file(login)} does not exist")
-    config.ensure_ports(paths.data_dir())  # port = 22 in ssh/*.toml where it is missing
+        for d in (old_shared_secure(), vault.system_secure()):
+            blob = d / f"identity.{login}.age"
+            if blob.is_file():
+                pyrage = vault._pyrage()
+                try:
+                    idents["shared"] = pyrage.x25519.Identity.from_str(
+                        pyrage.decrypt(blob.read_bytes(), [idents["mine"]]).decode())
+                except pyrage.DecryptError:
+                    pass
+                break
+    config.ensure_ports(paths.data_dir())
     data = config.load()
-    notes: list[str] = []
-    rows = convert(login, old, _addresses(data), secdir, ident, notes)
-    # the servers the creds fit now (the daemon and the menu see them at once)
-    data = config.load()
-    by = {r.name: r for r in rows}
-    for c in data.creds:
-        if c.scope == creds.MINE and c.name in by:
-            by[c.name].servers = ", ".join(creds.servers_for(c, data.hosts)) or "—"
-    if rows:
-        print_rows(rows)
-    for n in notes:
-        print(f"⚠ {n}")
+    rows = plan(data, mine_creds, shared_creds, set(mine or []), idents, login)
+    if not rows:
+        print("nothing to migrate: no v2 cred fits a server")
+        return
+    if any(set(r.dest.values()) & {"system"} for r in rows) and not (
+            vault.system_initialized() or (old_shared_secure() / vault.RECIPIENT).is_file()):
+        raise MigrateError("the team's key is not set up (shared/secure/) — qc system init first, "
+                           "or send everything to your own file: --mine " + ",".join(sorted(names)))
+    print_rows(rows)
+    if not would_change(rows, data, login) and not old_shared_secure().is_dir() and gitfilter.installed(paths.data_dir()):
+        print("✓ nothing to change: everything is already in the servers' files")
+        return
+    if not yes and not _yes("write this into the files?"):
+        print("cancelled, nothing changed")
+        return
+    if move_system_key():
+        print("✓ shared/secure → users/system/secure")
+    files = apply(rows, data, login)
+    for r in rows:
+        for n in r.notes:
+            print(f"⚠ {r.server}: {n}")
+    for f in files:
+        print(f"✓ {f}")
+    done = gitfilter.install(paths.data_dir())
+    if done:
+        print("✓ git filter installed: " + ", ".join(done))
     try:
-        sync.commit_local("qc migrate: creds")
-    except Exception as e:  # noqa: BLE001 — files are written; the next qc sync commits them
-        print(f"⚠ not committed: {e}")
-    if old:
-        old_age = [f"secure/{e}.age" for e in entries if (secdir / f"{e}.age").is_file()]
-        left = [f"{account.USERS}/{login}/{account.HOSTS}"] + \
-               ([f"{len(old_age)} password file(s) in {account.USERS}/{login}/secure/"] if old_age else [])
-        print(f"\nLeft in place: {' and '.join(left)}. After checking (qc check, the Creds tab), "
-              "remove them with: qc migrate --cleanup")
+        sync.commit_local("qc migrate: connections v3")
+        print("✓ committed (in git the passwords are encrypted)")
+    except Exception as e:  # noqa: BLE001
+        raise MigrateError(f"files are written, but the commit failed: {e}") from None
+    print("\nThe old creds are still there. After checking (qc pass ls, qc check): qc migrate --cleanup")
 
 
-def _cleanup(login: str) -> None:
-    from qc import sync
-
-    mine = creds.load_dir(creds.mine_dir(login), creds.MINE)
-    if not mine:
-        raise MigrateError("no creds yet — run qc migrate first, then clean up")
-    secdir = account.secure_dir(login)
+def _cleanup(mine_dir: Path, shared_dir: Path) -> None:
     gone = []
-    for p in sorted(secdir.glob("*.age")):
-        if p.name != vault.IDENTITY:
-            p.unlink()
-            gone.append(f"{account.USERS}/{login}/secure/{p.name}")
-    hosts = account.hosts_file(login)
-    if hosts.is_file():
-        hosts.unlink()
-        gone.append(f"{account.USERS}/{login}/{account.HOSTS}")
-    for g in gone:
-        print(f"removed {g}")
+    for d in (mine_dir, shared_dir):
+        if d.is_dir():
+            for p in sorted(d.glob("*")):
+                p.unlink()
+                gone.append(str(p.relative_to(paths.data_dir())))
+            d.rmdir()
     if not gone:
         print("nothing to remove")
         return
+    for g in gone:
+        print(f"removed {g}")
     try:
-        sync.commit_local("qc migrate: old files removed")
+        sync.commit_local("qc migrate: v2 creds removed")
     except Exception as e:  # noqa: BLE001
         print(f"⚠ not committed: {e}")
-
-
-def from_legacy(login: str, legacy: Path, old_ident) -> list[str]:
-    """qc login → copy from the old shared vault (~/qc/secure). Returns messages."""
-    old, _ = legacy_hosts(login)
-    data = config.load()
-    notes: list[str] = []
-    if old:
-        rows = convert(login, old, _addresses(data), legacy, old_ident, notes)
-        out = [f"cred '{r.name}' ({r.state}, password {r.password})" for r in rows]
-    else:
-        out = []
-        for p in sorted(legacy.glob("*.age")):
-            if p.name == vault.IDENTITY or not vault.NAME_RE.match(p.stem):
-                continue
-            if creds.path_of(creds.MINE, p.stem).exists():
-                continue
-            secret = _read_entry(legacy, p.stem, old_ident)
-            creds.create(creds.MINE, p.stem, "", [], secret)
-            out.append(f"cred '{p.stem}' (no login and no address yet — fill them in the Creds tab)")
-    return out + notes
