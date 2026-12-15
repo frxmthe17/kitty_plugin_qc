@@ -198,9 +198,10 @@ def run(cleanup: bool = False) -> None:
         print(f"⚠ not committed: {e}")
     if old:
         old_age = [f"secure/{e}.age" for e in entries if (secdir / f"{e}.age").is_file()]
-        print(f"\nThe old {account.USERS}/{login}/{account.HOSTS}"
-              + (f" and {len(old_age)} password file(s) in {account.USERS}/{login}/secure/" if old_age else "")
-              + " are left in place. After checking (qc check, the Creds tab), remove them with: qc migrate --cleanup")
+        left = [f"{account.USERS}/{login}/{account.HOSTS}"] + \
+               ([f"{len(old_age)} password file(s) in {account.USERS}/{login}/secure/"] if old_age else [])
+        print(f"\nLeft in place: {' and '.join(left)}. After checking (qc check, the Creds tab), "
+              "remove them with: qc migrate --cleanup")
 
 
 def _cleanup(login: str) -> None:

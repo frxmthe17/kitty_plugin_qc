@@ -165,7 +165,8 @@ def branch() -> str:
 
 
 def _foreign_paths(staged: list[str]) -> list[str]:
-    """Changes in other people's account folders (users/<other>/…): nobody but the owner writes there."""
+    """Changes in other people's account folders (users/<other>/…): nobody but the owner writes there.
+    shared/ (the team's creds and key copies) is open to everybody."""
     from qc import account
 
     me = account.current()

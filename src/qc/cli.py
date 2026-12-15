@@ -631,6 +631,8 @@ def do_edit(what: str | None) -> None:
         for ref in edit.creds_to_reseal(cred_before):
             reseal_cli(ref)
         r = edit.after_edit([f for f in files if f.is_file()] or files, f"qc: edit {what or 'manually'}")
+        for n in r.notes:
+            print(f"qc: {n}")
         if r.ok:
             print("✓ saved" + (", committed to ~/qc" if r.committed else ""))
             return

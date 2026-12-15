@@ -1629,6 +1629,8 @@ class QcApp(App[tuple | None]):
         rels = ", ".join(str(f.relative_to(paths.data_dir())) if paths.data_dir() in f.parents else str(f)
                          for f in files)
         r = edit.after_edit(files, f"qc: edit {what} ({rels})")
+        for n in r.notes:
+            self.notify(n, title="creds", timeout=8)
         if draft and self.tab in TREE_TABS:
             self.select_next[self.tab] = draft.name
         self.load_data()

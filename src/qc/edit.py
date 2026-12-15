@@ -264,6 +264,7 @@ class Result:
     line: int | None = None   # where the first error is (to reopen there)
     file: Path | None = None
     committed: bool = False
+    notes: list[str] = field(default_factory=list)  # what qc did on its own (a login moved into a cred…)
 
 
 def after_edit(files: list[Path], message: str) -> Result:
@@ -277,8 +278,9 @@ def after_edit(files: list[Path], message: str) -> Result:
             rels.add(str(f.resolve().relative_to(base.resolve())))
         except ValueError:
             pass
+    notes: list[str] = []
     try:
-        account.absorb()  # logins typed into shared files go into a cred of whoever saved them
+        notes = account.absorb()  # logins typed into shared files go into a cred of whoever saved them
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -302,7 +304,7 @@ def after_edit(files: list[Path], message: str) -> Result:
             if line is None and rel and (m := TOML_LINE_RE.search(i.text)):
                 line, bad_file = int(m.group(1)), base / rel
     if errors:
-        return Result(False, errors, line, bad_file or (files[0] if files else None))
+        return Result(False, errors, line, bad_file or (files[0] if files else None), notes=notes)
     try:
         sshgen.write(data)
     except OSError:
@@ -313,7 +315,7 @@ def after_edit(files: list[Path], message: str) -> Result:
             committed = sync.commit_local(message)
     except Exception:  # the commit is optional: the edit is already on disk and goes out with qc sync
         pass
-    return Result(True, committed=committed)
+    return Result(True, committed=committed, notes=notes)
 
 
 def snapshot(files: list[Path]) -> dict[Path, float]:
