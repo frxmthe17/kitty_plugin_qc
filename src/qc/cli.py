@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from qc import account, askpass, client, config, gitfilter, hosttext, install, migrate, paths, ports, settings, sshgen, sync, vault
+from qc import account, askpass, client, config, gitfilter, install, migrate, paths, ports, settings, sshgen, sync, vault
 
 
 def die(msg: str, code: int = 1) -> None:

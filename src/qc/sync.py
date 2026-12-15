@@ -30,18 +30,19 @@ subfolders work too: `ssh/prod/eu.toml` → folder `prod/eu`. Entry names are sh
   the folder is the menu folder. `{{name}}` — ask for the value when the command is picked.
 - `deploy/<folder>/<name>.toml` — deploys, one file = one deploy: steps run in order, here (`local`) or on a server
   (`on` + `run`), the first failing step stops it. `_name.toml` is a template, not a deploy: `template = "_name"`
-  takes its `[vars]` and `[[steps]]`. A server that has a sudo cred (`use = "sudo"` or `"both"`) gets its sudo
-  password typed from the vault.
+  takes its `[vars]` and `[[steps]]`. A server with a `sudo_password` gets it typed at a sudo prompt.
 - `users/<login>/` — one person's account: `secure/` holds the account's key (locked with that person's master
-  password), `creds/<name>.toml` — the person's creds: a login, a password (encrypted) and the addresses
-  it fits, like a saved login in a browser. Everything above is shared and has no logins or passwords: a `user` /
-  `password` written into `ssh/` is not used. `qc login <login>` — the first time it creates the account, on another
-  computer it logs in to it. Nobody writes into other people's folders (qc does not commit such changes).
+  password), `hosts.toml` — the person's own `user` / `password` / `sudo_password` / `identity` of servers, field by
+  field over the team's. Nobody writes into other people's folders (qc does not commit such changes).
+  `qc login <login>` — the first time it creates the account, on another computer it logs in to it.
   A forgotten master password cannot be recovered.
-- `shared/` — the team's creds: `creds/<name>.toml` (encrypted with the key of the system account `shared`),
-  `secure/` (its public key and one copy of the private key per member, encrypted to that member's key).
-  Everybody writes here; a conflict in `shared/creds/` is settled by `qc sync` itself: the version with the later
-  `updated` stays, the other one goes to `~/.local/state/qc/shared-lost/`. `qc shared init|add|rm` manages members.
+- `users/system/secure/` — the team's key (the system account): its public key and one copy of the private key per
+  member, encrypted to that member's key. `qc system init|add|rm|ls`. A conflict in `ssh/*.toml` is settled by
+  `qc sync` itself, by `[hosts.<name>]` tables: yours wins where both sides changed; the other one goes to
+  `~/.local/state/qc/shared-lost/`.
+- Logins and passwords are plain text on your disk and ciphers in git: the git filter `qc` (`.gitattributes`:
+  `ssh/**/*.toml` and `users/*/hosts.toml`) encrypts `password` / `sudo_password` on commit and decrypts them on pull
+  (the daemon, with your unlocked keys). Without the filter (`qc setup`) a commit is refused.
 
 ```toml
 # ssh/example.toml
@@ -50,6 +51,9 @@ group = "Example"
 [hosts.bastion]
 host = "10.0.0.1"
 port = 22                 # always written (qc adds it on save when it is missing)
+user = "team"             # the team's login and password; yours — in users/<you>/hosts.toml
+password = "abc"          # plain text on disk, a cipher in git (the team's key)
+# sudo_password = "abc"   # typed at a sudo prompt by `qc deploy`
 
 [hosts.db]
 host = "192.168.1.10"
@@ -59,18 +63,10 @@ jump = "bastion"          # = ssh -J
 #                         # ssh to db there (an interactive login only: no tunnels or scp through db)
 # options = { Compression = "yes" }
 
-# users/alice/creds/bastion.toml — Alice's own cred (Bob has his own users/bob/creds/)
-user = "alice"
-where = ["10.0.0.1:22"]   # host:port of the servers it fits (like a site in a browser's saved logins)
-# servers = ["db"]        # optional: only these servers (one address, different logins)
-use = "login"             # login | sudo | both (sudo: typed at a sudo prompt by `qc deploy`)
-updated = 2026-12-15T14:03:00Z   # qc sets it when the password changes
-# identity = "~/.ssh/id_ed25519"
-password = \"\"\"
------BEGIN AGE ENCRYPTED FILE-----
-(encrypted: the password and, once more, user / where / servers / use — if they differ, qc does not give the password)
------END AGE ENCRYPTED FILE-----
-\"\"\"
+# users/alice/hosts.toml — Alice's own values over the team's (Bob has his own users/bob/hosts.toml)
+[hosts.bastion]
+user = "alice"            # only user, password, sudo_password and identity can be overridden
+password = "xyz"          # plain on her disk, a cipher in git (her own key)
 
 # tunnels/example.toml
 [tunnels.db-pg]
