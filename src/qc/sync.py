@@ -30,12 +30,18 @@ subfolders work too: `ssh/prod/eu.toml` → folder `prod/eu`. Entry names are sh
   the folder is the menu folder. `{{name}}` — ask for the value when the command is picked.
 - `deploy/<folder>/<name>.toml` — deploys, one file = one deploy: steps run in order, here (`local`) or on a server
   (`on` + `run`), the first failing step stops it. `_name.toml` is a template, not a deploy: `template = "_name"`
-  takes its `[vars]` and `[[steps]]`. A server with `sudo_password = "<entry>"` gets its sudo password typed from the vault.
-- `users/<login>/` — accounts: logins (`hosts.toml`) and passwords (`secure/`, each in its own encrypted file)
-  of one person, under that person's own master password. Everything above is shared and has no logins or passwords:
-  a `user`/`password` written into `ssh/` is moved to the account of whoever saved it. `qc login <login>` —
-  the first time it creates the account, on another computer it logs in to it. Nobody writes into other
-  people's folders (qc does not commit such changes). A forgotten master password cannot be recovered.
+  takes its `[vars]` and `[[steps]]`. A server that has a sudo cred (`use = "sudo"` or `"both"`) gets its sudo
+  password typed from the vault.
+- `users/<login>/` — one person's account: `secure/` holds the account's key (locked with that person's master
+  password), `creds/<name>.toml` — the person's creds: a login, a password (encrypted) and the addresses
+  it fits, like a saved login in a browser. Everything above is shared and has no logins or passwords: a `user` /
+  `password` written into `ssh/` is not used. `qc login <login>` — the first time it creates the account, on another
+  computer it logs in to it. Nobody writes into other people's folders (qc does not commit such changes).
+  A forgotten master password cannot be recovered.
+- `shared/` — the team's creds: `creds/<name>.toml` (encrypted with the key of the system account `shared`),
+  `secure/` (its public key and one copy of the private key per member, encrypted to that member's key).
+  Everybody writes here; a conflict in `shared/creds/` is settled by `qc sync` itself: the version with the later
+  `updated` stays, the other one goes to `~/.local/state/qc/shared-lost/`. `qc shared init|add|rm` manages members.
 
 ```toml
 # ssh/example.toml
@@ -43,21 +49,28 @@ group = "Example"
 
 [hosts.bastion]
 host = "10.0.0.1"
+port = 22                 # always written (qc adds it on save when it is missing)
 
 [hosts.db]
 host = "192.168.1.10"
+port = 22
 jump = "bastion"          # = ssh -J
 # hop = "bastion"         # instead of jump, when the bastion forbids port forwarding: qc logs in to it and runs
 #                         # ssh to db there (an interactive login only: no tunnels or scp through db)
-# port = 2222
 # options = { Compression = "yes" }
 
-# users/alice/hosts.toml — Alice's own logins (Bob has his own users/bob/hosts.toml)
-[hosts.db]
+# users/alice/creds/bastion.toml — Alice's own cred (Bob has his own users/bob/creds/)
 user = "alice"
+where = ["10.0.0.1:22"]   # host:port of the servers it fits (like a site in a browser's saved logins)
+# servers = ["db"]        # optional: only these servers (one address, different logins)
+use = "login"             # login | sudo | both (sudo: typed at a sudo prompt by `qc deploy`)
+updated = 2026-12-15T14:03:00Z   # qc sets it when the password changes
 # identity = "~/.ssh/id_ed25519"
-password = "db"           # entry name in users/alice/secure, not the password itself
-sudo_password = "db-sudo" # qc deploy types it at the sudo prompt on this server
+password = \"\"\"
+-----BEGIN AGE ENCRYPTED FILE-----
+(encrypted: the password and, once more, user / where / servers / use — if they differ, qc does not give the password)
+-----END AGE ENCRYPTED FILE-----
+\"\"\"
 
 # tunnels/example.toml
 [tunnels.db-pg]
@@ -112,6 +125,7 @@ def _env() -> dict:
     env["GIT_TERMINAL_PROMPT"] = "0"  # on a timer there is nobody to ask for a password — fail with an error instead
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
     env["LC_ALL"] = "C"
+    env["GIT_EDITOR"] = "true"  # `git rebase --continue` must not open an editor
     return env
 
 
@@ -182,25 +196,42 @@ def _put_back(foreign: list[str]) -> str:
 
 
 def commit_local(message: str) -> bool:
-    from qc import account
+    from qc import account, config, creds
 
     try:
-        account.absorb()  # logins/passwords in shared files → the account of whoever saved them
-    except (OSError, account.AccountError):
+        account.absorb()  # logins in shared files → a cred of the account of whoever saved them
+    except Exception:  # noqa: BLE001 — the commit goes on without it
+        pass
+    try:
+        config.ensure_ports()  # port = 22 where a server has none
+    except OSError:
+        pass
+    unsealed: list[str] = []
+    try:
+        unsealed = creds.seal_plain()[1]  # a password typed into a cred file by hand is encrypted before it is committed
+    except Exception:  # noqa: BLE001
         pass
     git("add", "-A")
+    if unsealed:
+        git("reset", "-q", "--", *unsealed, check=False)  # a plain-text password never goes to git
     staged = git("diff", "--cached", "--name-only", "-z", check=False).stdout.split("\0")
     foreign = _foreign_paths([p for p in staged if p])
     if foreign:
         kept = _put_back(foreign)
-        with open(paths.state_dir() / "sync.log", "a") as f:
-            stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-            f.write(f"{stamp} ⚠ not committed — other accounts' files: {', '.join(foreign)} (copy: {kept})\n")
+        _log(f"⚠ not committed — other accounts' files: {', '.join(foreign)} (copy: {kept})")
+    if unsealed:
+        _log(f"⚠ not committed — plain-text password that could not be encrypted: {', '.join(unsealed)}")
     if git("diff", "--cached", "--quiet", check=False).returncode == 0:
         return False
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     git(*_identity_args(), "commit", "-q", "-m", f"{message} ({socket.gethostname()}, {stamp})")
     return True
+
+
+def _log(text: str) -> None:
+    paths.state_dir().mkdir(parents=True, exist_ok=True)
+    with open(paths.state_dir() / "sync.log", "a") as f:
+        f.write(f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M')} {text}\n")
 
 
 def _write_skeleton() -> None:
@@ -348,6 +379,57 @@ def _counts(br: str) -> tuple[int, int]:
     return int(behind), int(ahead)
 
 
+def _is_shared_cred(rel: str) -> bool:
+    parts = rel.split("/")
+    return len(parts) == 3 and parts[0] == "shared" and parts[1] == "creds" and parts[2].endswith(".toml")
+
+
+def _updated_of(text: str):
+    import tomllib
+
+    from qc import creds
+
+    try:
+        return creds.parse_ts(tomllib.loads(text).get("updated"))
+    except tomllib.TOMLDecodeError:
+        return None
+
+
+def _resolve_shared(rel: str) -> str:
+    """Both sides changed a shared cred: the later `updated` stays (a tie — the server's version), the other version
+    is kept in ~/.local/state/qc/shared-lost/<time>/ and noted in sync.log. During a rebase stage 2 is the server's
+    version, stage 3 is ours. → a short description for the message."""
+    remote = git("show", f":2:{rel}", check=False)
+    mine = git("show", f":3:{rel}", check=False)
+    sides = {"server": remote.stdout if remote.returncode == 0 else None,
+             "yours": mine.stdout if mine.returncode == 0 else None}
+    present = {k: v for k, v in sides.items() if v is not None}
+    if len(present) == 1:  # one side deleted it: keep the one that still has it
+        win, text = next(iter(present.items()))
+        lost = None
+        why = "the other side deleted it"
+    else:
+        ru, mu = _updated_of(sides["server"]), _updated_of(sides["yours"])
+        from qc import creds
+
+        if mu is not None and (ru is None or creds.aware(mu) > creds.aware(ru)):
+            win, lost = "yours", "server"
+        else:
+            win, lost = "server", "yours"
+        text = sides[win]
+        why = f"server updated {creds.fmt_ts(ru) or '?'}, yours {creds.fmt_ts(mu) or '?'}"
+    (paths.data_dir() / rel).write_text(text)
+    git("add", "--", rel)
+    where = ""
+    if lost and sides[lost] != text:
+        keep = paths.state_dir() / "shared-lost" / dt.datetime.now().strftime("%Y%m%d-%H%M%S") / f"{lost}-{rel}"
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        keep.write_text(sides[lost])
+        where = f" (the {lost} version is in {keep})"
+    _log(f"⚠ {rel}: conflict, kept the {win} version — {why}{where}")
+    return f"{rel.split('/')[-1].removesuffix('.toml')}: {win}"
+
+
 def _sync() -> dict:
     if not is_repo():
         raise SyncError("~/qc is not a repo yet — add a git URL in Settings")
@@ -360,15 +442,28 @@ def _sync() -> dict:
     br = branch()
     git("fetch", "-q", "origin", timeout=60)
     pulled = 0
+    resolved: list[str] = []
     has_remote = git("rev-parse", "--verify", "--quiet", f"origin/{br}", check=False).returncode == 0
     if has_remote:
         behind, _ = _counts(br)
         if behind:
-            r = git("rebase", "-q", f"origin/{br}", check=False)
-            if r.returncode != 0:
+            r = git(*_identity_args(), "rebase", "-q", f"origin/{br}", check=False)
+            for _ in range(50):  # each of our commits may conflict in turn
+                if r.returncode == 0:
+                    break
                 files = git("diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
+                if not files or not all(_is_shared_cred(f) for f in files):
+                    git("rebase", "--abort", check=False)
+                    raise SyncError("conflict in " + (", ".join(files) or "files") +
+                                    " — resolve it by hand in ~/qc", files)
+                for f in files:
+                    resolved.append(_resolve_shared(f))
+                r = git(*_identity_args(), "rebase", "--continue", check=False)
+                if r.returncode != 0 and not git("diff", "--name-only", "--diff-filter=U", check=False).stdout.strip():
+                    r = git(*_identity_args(), "rebase", "--skip", check=False)  # the resolution left nothing of our commit
+            else:
                 git("rebase", "--abort", check=False)
-                raise SyncError("conflict in " + (", ".join(files) or "files") + " — resolve it by hand in ~/qc", files)
+                raise SyncError("rebase does not finish — resolve it by hand in ~/qc")
             pulled = behind
     _, ahead = _counts(br) if has_remote else (0, int(git("rev-list", "--count", "HEAD").stdout))
     if ahead:
@@ -376,6 +471,8 @@ def _sync() -> dict:
     parts = []
     if pulled:
         parts.append(f"pulled {pulled}")
+    if resolved:
+        parts.append(f"{len(resolved)} shared cred conflict(s) settled by `updated`: {', '.join(resolved)}")
     if ahead:
         parts.append(f"pushed {ahead}")
     if pulled:

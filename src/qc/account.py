@@ -1,20 +1,19 @@
 """qc accounts: what is shared and what is personal in the data repo.
 
-Shared (everybody gets it with the next sync): ssh/ tunnels/ commands/ deploy/ — addresses, ports, jumps, steps.
-Personal: logins and passwords. Each person has an account folder in the same repo:
+Shared (everybody gets it with the next sync): ssh/ tunnels/ commands/ deploy/ — addresses, ports, jumps, steps —
+and shared/ (the team's creds, see creds.py). Personal: your logins and passwords, in an account folder:
 
-  users/<login>/hosts.toml          user / password / sudo_password / identity per server name from ssh/
+  users/<login>/creds/<name>.toml   your creds: login, where it fits, the encrypted password (creds.py)
   users/<login>/secure/identity.age the account's private age key, locked with the account's master password
   users/<login>/secure/recipient.txt
-  users/<login>/secure/<name>.age   the account's passwords
 
 Which account is used on this computer — settings `account.login` (`qc login <login>`), it is not synced.
 The first `qc login <login>` creates the account and asks for a new master password; on another computer the same
 `qc login <login>` (after the repo is synced) asks for that master password and everything saved is there.
-A forgotten master password cannot be recovered: the account's passwords are lost, logins in hosts.toml stay.
+A forgotten master password cannot be recovered: the account's passwords are lost, logins stay readable.
 
-Logins and passwords written into shared ssh/ files are not used. qc moves them into the account of whoever
-saved the file (absorb), so one person's login never reaches the others.
+Logins and passwords written into shared ssh/ files are not used. qc moves the login into a cred of the account of
+whoever saved the file (absorb), so one person's login never reaches the others.
 """
 from __future__ import annotations
 
@@ -25,14 +24,9 @@ from pathlib import Path
 from qc import paths, settings
 
 USERS = "users"
-CRED_FIELDS = ("user", "password", "sudo_password", "identity")
+CRED_FIELDS = ("user", "password", "sudo_password", "identity")  # what used to be written into ssh/*.toml
 LOGIN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
-HOSTS = "hosts.toml"
-HEADER = """\
-# Account {login}: your logins and password references for the servers in ssh/ (by server name).
-# Only you write here (qc does it when you save a server or a password); the others have their own users/<login>/.
-# password / sudo_password are names of entries in users/{login}/secure, not the passwords themselves.
-"""
+HOSTS = "hosts.toml"  # the old per-account file (before creds); `qc migrate` reads it
 _TABLE_RE = re.compile(r"""^\s*\[\s*hosts\s*\.\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))\s*\]""")
 _ANY_TABLE_RE = re.compile(r"^\s*\[")
 _CRED_LINE_RE = re.compile(rf"^\s*({'|'.join(CRED_FIELDS)})\s*=")
@@ -77,74 +71,11 @@ def logins() -> list[str]:
 
 
 def hosts_file(login: str | None = None) -> Path:
+    """The old users/<login>/hosts.toml (only `qc migrate` and the check for it use it)."""
     login = login or current()
     if not login:
         raise AccountError("not logged in — qc login <login>")
     return account_dir(login) / HOSTS
-
-
-# ---------- the account's hosts.toml ----------
-
-def creds(login: str | None = None) -> tuple[dict[str, dict[str, str]], list[str]]:
-    """({server: {field: value}}, problems) from the account's hosts.toml."""
-    login = login or current()
-    if not login:
-        return {}, []
-    path = hosts_file(login)
-    if not path.is_file():
-        return {}, []
-    try:
-        with path.open("rb") as f:
-            doc = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError) as e:
-        return {}, [f"{USERS}/{login}/{HOSTS}: cannot be read: {e}"]
-    out, problems = {}, []
-    for name, h in (doc.get("hosts") or {}).items():
-        if not isinstance(h, dict):
-            continue
-        extra = sorted(set(h) - set(CRED_FIELDS))
-        if extra:
-            problems.append(f"{USERS}/{login}/{HOSTS}: server '{name}': only {', '.join(CRED_FIELDS)} belong here "
-                            f"(addresses are shared, in ssh/): {', '.join(extra)} ignored")
-        out[str(name)] = {k: str(v) for k, v in h.items() if k in CRED_FIELDS and v not in (None, "")}
-    return out, problems
-
-
-def _q(s: str) -> str:
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def write_creds(values: dict[str, dict[str, str]], login: str | None = None) -> Path:
-    login = login or current()
-    path = hosts_file(login)
-    lines = [HEADER.format(login=login)]
-    for name in sorted(values):
-        fields = {k: v for k, v in values[name].items() if k in CRED_FIELDS and v}
-        if not fields:
-            continue
-        key = name if re.match(r"^[A-Za-z0-9_-]+$", name) else _q(name)
-        lines.append(f"[hosts.{key}]")
-        lines += [f"{k} = {_q(fields[k])}" for k in CRED_FIELDS if k in fields]
-        lines.append("")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("\n".join(lines))
-    tmp.replace(path)
-    return path
-
-
-def set_creds(server: str, **fields: str | None) -> Path:
-    """Set (value) or clear (None/"") the account's fields for one server."""
-    values, _ = creds()
-    cur = values.setdefault(server, {})
-    for k, v in fields.items():
-        if k not in CRED_FIELDS:
-            raise AccountError(f"'{k}' is not a login/password field")
-        if v:
-            cur[k] = str(v)
-        else:
-            cur.pop(k, None)
-    return write_creds(values)
 
 
 # ---------- logins and passwords written into shared files ----------
@@ -192,26 +123,59 @@ def _scan(path: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
 
 
 def absorb(base: Path | None = None) -> list[str]:
-    """Move login/password lines from shared ssh/ files into the current account (they win over what was there).
-    Not logged in — nothing is moved. Returns what was moved, for messages."""
+    """Move login lines from shared ssh/ files into a cred of the current account (the server's address).
+    Passwords written there are dropped — they are stored only encrypted, in creds. Not logged in — nothing is moved.
+    Returns what was done, for messages."""
+    from qc import creds
+
     if not current():
         return []
     base = base or paths.data_dir()
-    moved: list[str] = []
-    values, _ = creds()
-    changed = False
+    done: list[str] = []
+    own = [c for c in creds.load_all() if c.scope == creds.MINE and not c.problem]
     for path in sorted((base / "ssh").rglob("*.toml")) if (base / "ssh").is_dir() else []:
         found, keep = _scan(path)
         if not found:
             continue
+        try:
+            hosts = tomllib.loads(path.read_text()).get("hosts") or {}
+        except (OSError, tomllib.TOMLDecodeError):
+            continue  # not valid TOML: leave the file, qc check reports it
         for server, fields in found.items():
-            values.setdefault(server, {}).update(fields)
-            moved += [f"{server}.{k}" for k in fields]
+            h = hosts.get(server) or {}
+            addr = f"{h.get('host', '')}:{h.get('port') or 22}"
+            if "password" in fields or "sudo_password" in fields:
+                done.append(f"{server}: a password in a shared file is dropped — passwords are kept only encrypted, "
+                            "in Creds")
+            user = fields.get("user")
+            if not user or not h.get("host"):
+                continue
+            same = [c for c in own if creds.fits(c, server, addr)]
+            if any(c.user == user for c in same):
+                continue
+            if same:
+                done.append(f"{server}: login '{user}' ignored — your cred '{same[0].name}' ({same[0].user}) "
+                            "already fits it; change it in the Creds tab")
+                continue
+            name = _free_name(server, own)
+            try:
+                c = creds.create(creds.MINE, name, user, [addr], None, identity=fields.get("identity", ""))
+            except creds.CredError as e:
+                done.append(f"{server}: login '{user}' not moved: {e}")
+                continue
+            own.append(c)
+            done.append(f"{server}: login '{user}' → your cred '{name}'")
         path.write_text("".join(keep))
-        changed = True
-    if changed:
-        write_creds(values)
-    return moved
+    return done
+
+
+def _free_name(base: str, taken) -> str:
+    names = {c.name for c in taken}
+    name, n = base, 1
+    while name in names:
+        n += 1
+        name = f"{base}-{n}"
+    return name
 
 
 # ---------- create / log in ----------
@@ -232,9 +196,6 @@ def create(login: str, master: str) -> None:
     except Exception:
         settings.set_value("account.login", prev or "")
         raise
-    path = hosts_file(login)
-    if not path.exists():
-        write_creds({}, login)
 
 
 def login(login: str, master: str):
@@ -263,20 +224,14 @@ def legacy_exists() -> bool:
     return (legacy_dir() / "identity.age").is_file()
 
 
-def import_legacy(old_master: str, only: set[str] | None = None) -> list[str]:
-    """Copy passwords of the old shared vault into the current account (re-encrypted with its key).
-    Entries the account already has are skipped. Returns the copied names."""
-    from qc import vault
+def import_legacy(old_master: str) -> list[str]:
+    """Copy passwords of the old shared vault (~/qc/secure) into creds of the current account.
+    The servers' logins come from the account's old hosts.toml (as in qc migrate); without it — one cred per
+    password name, with no login and no address yet (fill them in, or they fit nothing).
+    Returns what was created, for messages."""
+    from qc import migrate, vault
 
     if not current():
         raise AccountError("not logged in — qc login <login>")
     old = vault.unlock(old_master, legacy_dir())
-    have = set(vault.names())
-    copied = []
-    for p in sorted(legacy_dir().glob("*.age")):
-        name = p.stem
-        if p.name == "identity.age" or name in have or (only is not None and name not in only):
-            continue
-        vault.put(name, vault.get(name, old, legacy_dir()))
-        copied.append(name)
-    return copied
+    return migrate.from_legacy(current(), legacy_dir(), old)

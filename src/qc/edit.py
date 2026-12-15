@@ -8,18 +8,16 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from qc import account, config, paths, settings, sshgen
+from qc import account, config, creds, paths, settings, sshgen
 
 # menu section → (folder in ~/qc, TOML table, template for a new entry)
 SECTIONS = {
     "ssh": ("ssh", "hosts", '''
 [hosts.{name}]
-host = ""                 # address (shared: everybody gets the server)
-user = ""                 # YOUR login: on save qc moves it to your account (users/<login>/hosts.toml)
+host = ""                 # address (shared: everybody gets the server; the login and password are a cred, Creds tab)
+port = 22                 # always written
 # jump = ""               # jump host (= ssh -J)
 # hop = ""                # or: log in to that server and run ssh there (its sshd forbids forwarding, -J fails)
-# port = 22
-# password = ""           # YOUR vault entry name (not the password itself) — also moved to your account
 description = ""
 '''),
     "tun": ("tunnels", "tunnels", '''
@@ -54,7 +52,7 @@ echo build here
 
 [[steps]]
 name = "install"
-on = "{{{{server}}}}"         # a server from ssh/; sudo_password = "…" on it types the sudo password
+on = "{{{{server}}}}"         # a server from ssh/; a sudo cred (use = "sudo") on it types the sudo password
 confirm = "Install?"      # asked before the step
 run = """
 echo on the server
@@ -119,17 +117,18 @@ def locate(data: config.Data, tab: str, name: str) -> tuple[Path, int | None]:
 
 
 def with_account(data: config.Data, tab: str, name: str, files: list[Path]) -> tuple[list[Path], int | None]:
-    """A server's login and password references are in the account, not in the shared file:
-    open users/<login>/hosts.toml next to it (a second vim tab) at that server. → (files, line in the 2nd file)."""
-    if tab != "ssh" or name not in data.hosts or not account.current():
+    """A server's login and password are in a cred, not in the shared file: open the cred that fits the server
+    next to it (a second vim tab). No cred — nothing is added. → (files, line in the 2nd file)."""
+    if tab != "ssh" or name not in data.hosts:
         return files, None
-    mine = account.hosts_file()
-    if not mine.is_file():
-        account.write_creds({})  # an empty file with the header: there is somewhere to write user = "…"
-    line = entry_line(mine, "hosts", name)
-    if line is None:  # not in the account yet: the end of the file, where `[hosts.<name>]` + user = "…" go
-        line = max(1, len(mine.read_text().splitlines()))
-    return [*files, mine], line
+    ref = data.hosts[name].cred_source
+    if not ref:
+        return files, None
+    try:
+        path = creds.path_of(*creds.parse_ref(ref))
+    except creds.CredError:
+        return files, None
+    return ([*files, path], 1) if path.is_file() else (files, None)
 
 
 def dir_files(data: config.Data, tab: str, d: str) -> list[Path]:
@@ -152,6 +151,9 @@ def find_any(data: config.Data, what: str) -> tuple[str, list[Path], int | None]
             path, line = locate(data, tab, what)
             return tab, [path], line
     base = paths.data_dir()
+    for c in data.creds:
+        if what in (c.name, c.ref):
+            return "cred", [c.file], None
     p = Path(what).expanduser()
     for cand in (p, base / what, base / f"{what}.toml"):
         if cand.is_file():
@@ -276,8 +278,16 @@ def after_edit(files: list[Path], message: str) -> Result:
         except ValueError:
             pass
     try:
-        account.absorb()  # logins/passwords typed into shared files go to the account of whoever saved them
-    except (OSError, account.AccountError):
+        account.absorb()  # logins typed into shared files go into a cred of whoever saved them
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        config.ensure_ports()  # port = 22 where a server has none
+    except OSError:
+        pass
+    try:
+        creds.seal_plain()  # a password typed into a cred file is encrypted at once
+    except Exception:  # noqa: BLE001
         pass
     data = config.load()
     mine = {n for store in (data.hosts, data.tunnels, data.commands, data.deploys)
@@ -316,16 +326,63 @@ def snapshot(files: list[Path]) -> dict[Path, float]:
     return out
 
 
-def remember_password(data: config.Data, server: str, entry: str, secret: str) -> str:
-    """Save a typed password in the account's vault; if the server has no `password = …` in the account yet,
-    the account's hosts.toml gets it. Returns what was done."""
-    from qc import vault
+# ---------- creds edited in the editor ----------
 
-    vault.put(entry, secret)
-    done = f"password '{entry}' saved"
+def is_cred_file(path: Path) -> bool:
+    p = path.resolve()
+    try:
+        if p.parent == creds.shared_dir().resolve():
+            return True
+        return bool(account.current()) and p.parent == creds.mine_dir().resolve()
+    except (OSError, creds.CredError):
+        return False
+
+
+def cred_signature(path: Path) -> tuple | None:
+    """What a re-seal depends on: the plain part and the encrypted one."""
+    if not path.is_file():
+        return None
+    c = creds.read_file(path, creds.MINE)
+    return (str(sorted(creds.open_part(c).items(), key=str)), c.cipher, c.problem)
+
+
+def cred_snapshot(files: list[Path]) -> dict[Path, tuple | None]:
+    return {f: cred_signature(f) for f in files if is_cred_file(f)}
+
+
+def creds_to_reseal(before: dict[Path, tuple | None]) -> list[str]:
+    """References of the creds whose plain part was changed in the editor: their encrypted copy of it must be
+    refreshed (that needs the keys). A plain-text password typed in is encrypted here and now (public key only)."""
+    try:
+        creds.seal_plain()
+    except Exception:  # noqa: BLE001
+        pass
+    out = []
+    for f, sig in before.items():
+        if not f.is_file():
+            continue
+        now = cred_signature(f)
+        if now != sig and now and not now[2]:
+            scope = creds.SHARED if f.resolve().parent == creds.shared_dir().resolve() else creds.MINE
+            out.append(f"{scope}:{f.stem}")
+    return out
+
+
+def remember_password(data: config.Data, server: str, secret: str, login: str = "") -> str:
+    """Save a typed password: into the cred that fits the server (a shared one — for everybody), or, if there is
+    none, into a new cred of yours for the server's address. Returns what was done."""
     h = data.hosts.get(server)
-    if h and h.password != entry:
-        account.set_creds(server, password=entry)
-        done += f", server '{server}' now refers to it (your {account.USERS}/{account.current()}/{account.HOSTS})"
-    vault.commit(f"qc: password {entry} saved")
-    return done
+    if h is None:
+        raise creds.CredError(f"no server '{server}'")
+    if h.cred_source:
+        creds.set_password(h.cred_source, secret)
+        who = "everybody's (shared)" if h.cred_source.startswith("shared:") else "your"
+        return f"password of the cred {h.cred_source} updated ({who})"
+    user = h.user or login.split("@")[0]
+    taken = {c.name for c in data.creds if c.scope == creds.MINE}
+    name, n = server, 1
+    while name in taken:
+        n += 1
+        name = f"{server}-{n}"
+    creds.create(creds.MINE, name, user, [creds.addr_of(h)], secret)
+    return f"cred '{name}' created: {user} at {creds.addr_of(h)}"

@@ -13,7 +13,7 @@ import signal
 import sys
 import time
 
-from qc import account, askpass, config, paths, ports, settings, sshgen, vault
+from qc import account, askpass, config, creds, paths, ports, settings, sshgen, vault
 
 # (what to look for in ssh output, what to show, whether to retry)
 # Login errors are not retried: it is pointless, and fail2ban on the server may ban our IP.
@@ -78,12 +78,11 @@ def timeout_hours() -> float:
 
 
 def locked_ok(d: "Daemon", st: "TunnelState") -> bool:
-    """Passwords that are in the vault need it unlocked (unless the user already typed them this time);
+    """Passwords from creds need the vault unlocked (unless the user already typed them this time);
     passwords that are not saved anywhere are asked in the menu when ssh needs them."""
-    saved = set(vault.names()) if vault.initialized() else set()
     locked = [h for h in vault.host_chain(d.data, st.spec.via)
-              if d.data.hosts[h].password in saved and h not in st.manual]
-    return not (locked and d.identity is None)
+              if d.data.hosts[h].password and h not in st.manual]
+    return not (locked and d.keys is None)
 
 
 def route(spec: config.Tunnel) -> str:
@@ -148,7 +147,9 @@ class Daemon:
         self.tunnels: dict[str, TunnelState] = {}
         self.mtime: float | None = None
         self.stopping = asyncio.Event()
-        self.identity = None  # unlocked vault key (pyrage Identity) or None
+        self.keys: vault.Keys | None = None  # unlocked keys (the account's and the shared one) or None
+        self.rejected: dict[str, dict] = {}  # cred ref → {"since", "mtime", "server", "login"}: ssh refused its password
+        self.cred_cache: dict[str, tuple[tuple, str]] = {}  # cred ref → (file mtime, verify() result)
         self.lock_at: float | None = None
         self.asked: dict[str, tuple[float, set[str]]] = {}  # askpass token → (time, servers already answered)
 
@@ -156,8 +157,11 @@ class Daemon:
 
     def scan_mtime(self) -> float:
         base, m = paths.data_dir(), 0.0
-        for sub in ("ssh", "tunnels"):
-            d = base / sub
+        me = account.current()
+        dirs = [base / "ssh", base / "tunnels", base / "shared" / "creds"]
+        if me:
+            dirs.append(account.account_dir(me) / "creds")
+        for d in dirs:
             try:
                 m = max(m, d.stat().st_mtime)  # deleting a file changes the folder mtime
                 for f in d.rglob("*"):
@@ -165,19 +169,17 @@ class Daemon:
                         m = max(m, f.stat().st_mtime)
             except OSError:
                 pass
-        # the account: whose it is (settings of this computer) and its logins
-        for f in (paths.config_dir() / "settings.toml", account.hosts_file(account.current()) if account.current() else None):
-            try:
-                if f:
-                    m = max(m, f.stat().st_mtime)
-            except OSError:
-                pass
+        # whose account this is (settings of this computer)
+        try:
+            m = max(m, (paths.config_dir() / "settings.toml").stat().st_mtime)
+        except OSError:
+            pass
         return m
 
     def reload(self) -> None:
         self.mtime = self.scan_mtime()
         login = account.current()
-        if login != getattr(self, "login", login) and self.identity is not None:
+        if login != getattr(self, "login", login) and self.keys is not None:
             self.lock()  # another account on this computer: the old key must not stay unlocked
             log("account changed — vault locked")
         self.login = login
@@ -378,32 +380,108 @@ class Daemon:
 
     # ---------- password vault ----------
 
+    def refresh_shared(self) -> None:
+        """The copy of the shared key may have appeared after the unlock (qc shared init / add, a sync):
+        it is encrypted to our key, which is in memory — no new master password needed."""
+        if self.keys is not None and self.keys.shared is None and vault.shared_access():
+            try:
+                self.keys.shared = vault.shared_unlock(self.keys.mine)
+            except vault.VaultError:
+                pass
+
     def vault_state(self) -> dict:
-        return {"initialized": vault.initialized(), "unlocked": self.identity is not None, "lock_at": self.lock_at}
+        self.refresh_shared()
+        return {"initialized": vault.initialized(), "unlocked": self.keys is not None, "lock_at": self.lock_at,
+                "shared": bool(self.keys and self.keys.shared is not None)}
 
     def lock(self) -> None:
-        self.identity, self.lock_at = None, None
+        self.keys, self.lock_at = None, None
+        self.cred_cache.clear()
 
     async def unlock(self, password: str) -> dict:
         try:
-            ident = await asyncio.to_thread(vault.unlock, password)
+            keys = await asyncio.to_thread(vault.unlock_keys, password)
         except vault.VaultError as e:
             return {"ok": False, "error": str(e)}
         hours = timeout_hours()
-        self.identity, self.lock_at = ident, (time.time() + hours * 3600 if hours > 0 else None)
-        log("vault unlocked")
+        self.keys, self.lock_at = keys, (time.time() + hours * 3600 if hours > 0 else None)
+        log("vault unlocked" + (" (with the shared key)" if keys.shared is not None else ""))
         for st in self.tunnels.values():  # tunnels waiting for the vault — try right away
             if st.state == "retry":
                 st.wake.set()
         return {"ok": True, **self.vault_state()}
 
-    def secret(self, name: str) -> dict:
-        if self.identity is None:
+    def secret(self, ref: str) -> dict:
+        self.refresh_shared()
+        if self.keys is None:
             return {"ok": False, "error": "the password vault is locked", "locked": True}
         try:
-            return {"ok": True, "secret": vault.get(name, self.identity)}
-        except vault.VaultError as e:
+            return {"ok": True, "secret": creds.password(ref, self.keys)}
+        except creds.CredError as e:
             return {"ok": False, "error": str(e)}
+
+    def cred_states(self) -> dict[str, str]:
+        """creds.verify() of every cred (cached by file time): the menu's ⚠ column. Empty while locked."""
+        self.refresh_shared()
+        if self.keys is None:
+            return {}
+        out = {}
+        for c in self.data.creds:
+            if c.problem:
+                continue
+            try:
+                mt = c.file.stat().st_mtime_ns
+            except OSError:
+                continue
+            mt = (mt, self.keys.shared is not None)  # a state of a shared cred changes when its key arrives
+            hit = self.cred_cache.get(c.ref)
+            if not hit or hit[0] != mt:
+                hit = (mt, creds.verify(c, self.keys))
+                self.cred_cache[c.ref] = hit
+            out[c.ref] = hit[1]
+        return out
+
+    def rejected_refs(self) -> dict[str, dict]:
+        """Creds whose saved password ssh refused (until the cred file changes)."""
+        for ref, info in list(self.rejected.items()):
+            try:
+                if creds.get(ref).file.stat().st_mtime_ns != info["mtime"]:
+                    del self.rejected[ref]
+            except (creds.CredError, OSError):
+                del self.rejected[ref]
+        return self.rejected
+
+    def mark_rejected(self, ref: str | None, server: str, login: str) -> None:
+        if not ref:
+            return
+        try:
+            mt = creds.get(ref).file.stat().st_mtime_ns
+        except (creds.CredError, OSError):
+            return
+        if ref not in self.rejected:
+            log(f"the saved password of {ref} was rejected by {login}")
+        self.rejected[ref] = {"since": time.time(), "mtime": mt, "server": server, "login": login}
+
+    def cred_op(self, req: dict) -> dict:
+        """Changes of a cred that need the keys: take / push / refresh / reseal (see creds.py)."""
+        op, ref = str(req.get("op", "")), str(req.get("ref", ""))
+        self.refresh_shared()
+        if self.keys is None:
+            return {"ok": False, "error": "the password vault is locked", "locked": True}
+        try:
+            if op == "take":
+                c = creds.take(ref, self.keys)
+            elif op == "push":
+                c = creds.push(ref, self.keys, overwrite=bool(req.get("overwrite")))
+            elif op == "refresh":
+                c = creds.refresh(ref, self.keys)
+            elif op == "reseal":
+                return {"ok": True, "changed": creds.reseal(ref, self.keys)}
+            else:
+                return {"ok": False, "error": f"unknown cred operation {op!r}"}
+        except (creds.CredError, vault.VaultError) as e:
+            return {"ok": False, "error": str(e)}
+        return {"ok": True, "ref": c.ref}
 
     async def answer_askpass(self, prompt: str, chain: list[str], token: str, tunnel: str = "") -> dict:
         if self.scan_mtime() != self.mtime:
@@ -425,6 +503,8 @@ class Daemon:
             done[key] = times + 1
         entry = self.data.hosts[host].password if host else None
 
+        if entry and 0 < times < 99 and (st is None or key not in st.manual):
+            self.mark_rejected(entry, host or key, login)
         if st is None:  # qc ssh: only the vault, and a saved password is never sent twice (fail2ban)
             if times:
                 return {"ok": False, "error": f"the saved password for '{key}' was rejected — not trying again"}
@@ -445,7 +525,7 @@ class Daemon:
             if key in st.manual:  # typed earlier for this tunnel (reconnect)
                 st.used.add(key)
                 return {"ok": True, "secret": st.manual[key]}
-            if entry and vault.initialized() and entry in vault.names() and self.identity is not None:
+            if entry and self.keys is not None:
                 r = self.secret(entry)
                 if r.get("ok"):
                     return r
@@ -485,15 +565,15 @@ class Daemon:
 
     def take_unsaved(self, st: TunnelState) -> list[dict]:
         """Typed passwords that worked: for the "save it?" question. Asked once."""
-        saved = set(vault.names()) if vault.initialized() else set()
         out = []
         for key in sorted(st.unsaved):
             if key not in st.manual:
                 continue
             server = key if key in self.data.hosts else None
-            entry = (self.data.hosts[server].password or server) if server else None
-            out.append({"host": key, "server": server, "login": st.logins.get(key, key), "entry": entry,
-                        "update": bool(entry and entry in saved), "secret": st.manual[key]})
+            h = self.data.hosts.get(server) if server else None
+            ref = h.cred_source if h else None  # the cred of this server: its password is updated
+            out.append({"host": key, "server": server, "login": st.logins.get(key, key), "cred": ref,
+                        "update": bool(ref), "secret": st.manual[key]})
         st.unsaved.clear()
         return out
 
@@ -533,6 +613,8 @@ class Daemon:
                 "tunnels": [st.to_dict() for st in self.tunnels.values()],
                 "issues": [{"level": i.level, "text": i.text} for i in self.issues],
                 "vault": self.vault_state(),
+                "creds": self.cred_states(),
+                "rejected": self.rejected_refs(),
             }
         if cmd == "vault":
             return {"ok": True, **self.vault_state()}
@@ -544,6 +626,8 @@ class Daemon:
             return {"ok": True, **self.vault_state()}
         if cmd == "secret":
             return self.secret(str(req.get("name", "")))
+        if cmd == "cred":
+            return await asyncio.to_thread(self.cred_op, req)
         if cmd == "askpass":
             return await self.answer_askpass(str(req.get("prompt", "")), list(req.get("chain") or []),
                                              str(req.get("token", "")), str(req.get("tunnel", "")))

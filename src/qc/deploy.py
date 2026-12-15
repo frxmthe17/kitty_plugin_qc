@@ -2,7 +2,8 @@
 
 Every step runs in its own pseudo-terminal: progress bars, colours and questions work as in a normal terminal,
 and you can type into it (Ctrl+C stops the step). All output also goes to a log file.
-On a server with `sudo_password = "<vault entry>"` the first sudo prompt of a step is answered from the vault;
+On a server with a sudo cred (a cred with use = sudo or both that fits it) the first sudo prompt of a step is answered
+from the vault;
 if sudo says the password is wrong, it is not sent again — the prompt is left to you.
 """
 from __future__ import annotations
@@ -149,7 +150,7 @@ def ask(question: str) -> bool:
 
 
 def run(name: str, ssh_env, get_secret) -> int:
-    """ssh_env(data, server) → env with passwords for logging in (or None); get_secret(entry) → a password."""
+    """ssh_env(data, server) → env with passwords for logging in (or None); get_secret(cred ref) → a password."""
     data = config.load()
     d = data.deploys.get(name)
     if d is None:
@@ -186,12 +187,12 @@ def run(name: str, ssh_env, get_secret) -> int:
     for srv in d.servers():
         srv = d.render(srv, extra)
         envs[srv] = ssh_env(data, srv)
-        entry = data.hosts[srv].sudo_password
-        if entry and entry in (vault.names() if vault.initialized() else []):
-            sudo[srv] = get_secret(entry)
-        elif entry:
-            say(f"{DIM}qc: sudo password '{entry}' for {srv} is not in the vault — type it at the prompt "
-                f"(qc pass add {entry} saves it){RESET}")
+        h = data.hosts[srv]
+        if h.sudo_password:
+            sudo[srv] = get_secret(h.sudo_password)
+        elif h.sudo_source:
+            say(f"{DIM}qc: the sudo cred '{h.sudo_source}' for {srv} has no password — type it at the prompt "
+                f"(qc cred set {h.sudo_source} saves it){RESET}")
 
     # local steps (scp, rsync to those servers) get the same passwords: every server of the deploy and its jump hosts
     local_env = None

@@ -1,12 +1,16 @@
-"""Password vault of the current account, ~/qc/users/<login>/secure — safe to keep in a (private) git repo.
+"""Keys of the current account, ~/qc/users/<login>/secure — safe to keep in a (private) git repo.
 
 Layout (see account.py — every person has an own account, key and master password):
   recipient.txt   public age key ("age1…"); passwords can be ADDED without the master password
   identity.age    the private age key, itself encrypted with the account's master password (scrypt)
-  <name>.age      one password per file, encrypted to the public key — so two computers editing
-                  different passwords never conflict in git
 
-Reading a password needs the private key, which needs the master password. The daemon keeps the unlocked key
+The passwords themselves live inside the creds (creds.py, one file per cred, encrypted to the public key).
+
+The system account `shared` (shared/secure/) holds the team's key: recipient.txt (public) and one copy of the
+private key per member, identity.<login>.age, encrypted to that member's public key. A member who unlocked
+his own account reads the shared creds too; adding a member is one more copy.
+
+Reading a password needs the private key, which needs the master password. The daemon keeps the unlocked keys
 in memory for a while (settings vault.timeout_hours), so ssh, tunnels and the menu do not ask every time.
 """
 from __future__ import annotations
@@ -14,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from qc import paths
@@ -60,20 +65,6 @@ def check_name(name: str) -> str:
     if not NAME_RE.match(name) or name.endswith(".age"):
         raise VaultError(f"bad name '{name}': only Latin letters, digits, . _ -")
     return name
-
-
-def entry_path(name: str) -> Path:
-    return secure_dir() / f"{check_name(name)}.age"
-
-
-def names() -> list[str]:
-    try:
-        d = secure_dir()
-    except VaultError:
-        return []
-    if not d.is_dir():
-        return []
-    return sorted(p.stem for p in d.glob("*.age") if p.name != IDENTITY and NAME_RE.match(p.stem))
 
 
 def _write(path: Path, data: bytes) -> None:
@@ -130,30 +121,127 @@ def change_master(old: str, new: str) -> None:
     _write(secure_dir() / IDENTITY, _pyrage().passphrase.encrypt(str(ident).encode(), new))
 
 
-def put(name: str, secret: str) -> None:
-    """Add or replace a password. Needs only the public key — no master password."""
-    if not secret:
-        raise VaultError("the password is empty")
-    _write(entry_path(name), _pyrage().encrypt(secret.encode(), [_recipient()]))
+# ---------- the shared system account ----------
+
+SHARED = "shared"
 
 
-def remove(name: str) -> None:
-    try:
-        entry_path(name).unlink()
-    except FileNotFoundError:
-        raise VaultError(f"no password '{name}'") from None
+@dataclass
+class Keys:
+    """The unlocked keys: the account's own and (if the account has a copy) the team's `shared`."""
+    mine: object
+    shared: object | None = None
+
+    def for_scope(self, scope: str):
+        return self.shared if scope == SHARED else self.mine
 
 
-def get(name: str, identity, d: Path | None = None) -> str:
+def shared_secure() -> Path:
+    return paths.data_dir() / SHARED / "secure"
+
+
+def shared_initialized() -> bool:
+    return (shared_secure() / RECIPIENT).is_file()
+
+
+def shared_recipient():
     pyrage = _pyrage()
     try:
-        blob = (d / f"{check_name(name)}.age" if d else entry_path(name)).read_bytes()
-    except OSError:
-        raise VaultError(f"no password '{name}' in the vault") from None
+        return pyrage.x25519.Recipient.from_str((shared_secure() / RECIPIENT).read_text().strip())
+    except (OSError, pyrage.RecipientError):
+        raise VaultError("shared creds are not set up — qc shared init") from None
+
+
+def member_recipient(login: str):
+    from qc import account
+
+    pyrage = _pyrage()
     try:
-        return pyrage.decrypt(blob, [identity]).decode()
+        return pyrage.x25519.Recipient.from_str((account.secure_dir(login) / RECIPIENT).read_text().strip())
+    except (OSError, pyrage.RecipientError):
+        raise VaultError(f"'{login}' has no public key (users/{login}/secure/recipient.txt) — "
+                         "sync first, or the account does not exist") from None
+
+
+def shared_copy(login: str) -> Path:
+    return shared_secure() / f"identity.{login}.age"
+
+
+def shared_members() -> list[str]:
+    d = shared_secure()
+    if not d.is_dir():
+        return []
+    return sorted(p.name[len("identity."):-len(".age")] for p in d.glob("identity.*.age"))
+
+
+def shared_access(login: str | None = None) -> bool:
+    """The account has a copy of the shared key (it can read the shared creds once unlocked)."""
+    from qc import account
+
+    login = login or account.current()
+    return bool(login) and shared_copy(login).is_file()
+
+
+def shared_unlock(identity, login: str | None = None):
+    """The shared private key from the copy encrypted to this account; None — there is no copy."""
+    from qc import account
+
+    pyrage = _pyrage()
+    login = login or account.current()
+    try:
+        blob = shared_copy(login).read_bytes()
+    except OSError:
+        return None
+    try:
+        return pyrage.x25519.Identity.from_str(pyrage.decrypt(blob, [identity]).decode())
     except pyrage.DecryptError:
-        raise VaultError(f"password '{name}' was encrypted with another key (not this account's)") from None
+        raise VaultError("the copy of the shared key is encrypted to another key (the account was re-created?) "
+                         "— ask a member to run qc shared add " + str(login)) from None
+
+
+def _shared_files() -> None:
+    d = shared_secure()
+    d.mkdir(parents=True, exist_ok=True)
+    ga = d / ".gitattributes"
+    if not ga.exists():
+        ga.write_text(GITATTRIBUTES)
+
+
+def shared_init() -> None:
+    """Create the key of the shared account and a copy for the current account. Needs no master password."""
+    from qc import account
+
+    if not initialized():
+        raise VaultError("not logged in — qc login <login>")
+    if shared_initialized():
+        raise VaultError("shared creds are already set up — qc shared add <login> adds a member")
+    pyrage = _pyrage()
+    ident = pyrage.x25519.Identity.generate()
+    _shared_files()
+    me = account.current()
+    _write(shared_copy(me), pyrage.encrypt(str(ident).encode(), [_recipient()]))
+    (shared_secure() / RECIPIENT).write_text(str(ident.to_public()) + "\n")
+
+
+def shared_add(login: str, shared_identity) -> None:
+    """A copy of the shared key for another member (needs his public key and the shared key from an unlocked account)."""
+    _write(shared_copy(login), _pyrage().encrypt(str(shared_identity).encode(), [member_recipient(login)]))
+
+
+def shared_remove(login: str) -> None:
+    try:
+        shared_copy(login).unlink()
+    except FileNotFoundError:
+        raise VaultError(f"'{login}' has no copy of the shared key") from None
+
+
+def unlock_keys(master: str) -> Keys:
+    """Master password → the account's key and, if there is a copy, the shared key."""
+    mine = unlock(master)
+    try:
+        return Keys(mine, shared_unlock(mine))
+    except VaultError:
+        return Keys(mine, None)  # a stale copy must not block the account itself
 
 
 def commit(message: str) -> None:

@@ -7,7 +7,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from qc import account, paths
+from qc import account, creds as credmod, paths
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # {{port}} is a placeholder in commands (any alphabet); {{.Names}} (docker) and {{json .}} are not placeholders
@@ -24,9 +24,14 @@ class Host:
     # hop: log in to that server and run ssh to this one there — for a bastion that does not allow port forwarding,
     # where ProxyJump (jump) cannot work. An interactive login only: no tunnels, scp or jumps through such a server.
     hop: str | None = None
+    # user / identity / password / sudo_password come from the cred that fits the server's address (creds.assign):
+    # your own first, then a shared one. password and sudo_password are cred references ("mine:<name>" /
+    # "shared:<name>", set only if the cred has a password), never the password itself.
     identity: str | None = None
-    password: str | None = None  # entry name in the password vault, not the password itself
-    sudo_password: str | None = None  # vault entry that `qc deploy` types at a sudo prompt on this server
+    password: str | None = None
+    sudo_password: str | None = None  # the cred `qc deploy` types at a sudo prompt on this server
+    cred_source: str | None = None  # the cred the login comes from ("mine:<name>" / "shared:<name>"), password or not
+    sudo_source: str | None = None
     options: dict[str, str] = field(default_factory=dict)
     description: str = ""
     group: str = ""  # menu folder: "prod/eu"
@@ -170,6 +175,7 @@ class Data:
     tunnels: dict[str, Tunnel] = field(default_factory=dict)
     commands: dict[str, Command] = field(default_factory=dict)
     deploys: dict[str, Deploy] = field(default_factory=dict)
+    creds: list[credmod.Cred] = field(default_factory=list)  # yours and the shared ones
     issues: list[Issue] = field(default_factory=list)  # file read errors
 
 
@@ -233,12 +239,14 @@ def load(base: Path | None = None) -> Data:
             if not isinstance(h, dict) or not h.get("host"):
                 data.issues.append(Issue("error", f"{rel}: server '{name}' has no host field"))
                 continue
-            # logins and passwords are personal (users/<login>/hosts.toml), a shared file only has addresses
+            # logins and passwords live in creds (users/<login>/creds, shared/creds), a shared file only has addresses
             shared = [k for k in account.CRED_FIELDS if h.get(k) not in (None, "")]
             if shared:
                 data.issues.append(Issue("warning", f"{rel}: server '{name}': {', '.join(shared)} in a shared file "
-                                                    "are not used — logins and passwords are per account; "
-                                                    "qc moves them to your users/<login>/hosts.toml when you save"))
+                                                    "are not used — logins and passwords are kept in Creds; "
+                                                    "qc moves the login into your cred when you save"))
+            if not h.get("port"):
+                data.issues.append(Issue("warning", f"{rel}: server '{name}': port missing — qc writes 22 on save"))
             try:
                 obj = Host(
                     name=name, host=str(h["host"]),
@@ -252,16 +260,12 @@ def load(base: Path | None = None) -> Data:
             add("server", data.hosts, name, obj, rel)
 
     login = account.current()
-    mine, problems = account.creds(login)
-    data.issues += [Issue("warning", p) for p in problems]
-    for name, fields in mine.items():
-        h = data.hosts.get(name)
-        if h is None:
-            data.issues.append(Issue("warning", f"{account.USERS}/{login}/{account.HOSTS}: server '{name}' "
-                                                "is not in ssh/ (deleted or renamed?)"))
-            continue
-        for k, v in fields.items():
-            setattr(h, k, v)
+    data.creds = credmod.load_all(login)
+    for level, text in credmod.assign(data.hosts, data.creds):
+        data.issues.append(Issue(level, text))
+    if login and account.hosts_file(login).is_file():
+        data.issues.append(Issue("warning", f"{account.USERS}/{login}/{account.HOSTS}: the old format, not used any "
+                                            "more — qc migrate turns it into creds"))
 
     for path in _files(base, "tunnels"):
         doc = read(path)
@@ -380,6 +384,57 @@ def _deploy(base: Path, path: Path, doc: dict, rel: str, issues: list, read) -> 
                   template_file=tfile)
 
 
+_BLOCK_RE = re.compile(r"""^\s*\[\s*hosts\s*\.\s*(?:"[^"]+"|'[^']+'|[A-Za-z0-9._-]+)\s*\]""")
+_TABLE_START_RE = re.compile(r"^\s*\[")
+_HOST_LINE_RE = re.compile(r"^(\s*)host\s*=")
+_PORT_LINE_RE = re.compile(r"^\s*port\s*=")
+
+
+def add_missing_ports(text: str) -> str:
+    """`port = 22` after the `host = …` line of every [hosts.<name>] block that has no port (comments stay)."""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        if not _BLOCK_RE.match(lines[i]):
+            out.append(lines[i])
+            i += 1
+            continue
+        j = i + 1
+        while j < len(lines) and not _TABLE_START_RE.match(lines[j]):
+            j += 1
+        block = lines[i:j]
+        host_at = next((k for k, ln in enumerate(block) if _HOST_LINE_RE.match(ln)), None)
+        if host_at is not None and not any(_PORT_LINE_RE.match(ln) for ln in block):
+            indent = _HOST_LINE_RE.match(block[host_at]).group(1)
+            if not block[host_at].endswith("\n"):
+                block[host_at] += "\n"
+            block.insert(host_at + 1, f"{indent}port = 22\n")
+        out += block
+        i = j
+    return "".join(out)
+
+
+def ensure_ports(base: Path | None = None) -> list[str]:
+    """Write `port = 22` into ssh/*.toml servers that have none. → changed files (relative)."""
+    base = base or paths.data_dir()
+    changed = []
+    for path in _files(base, "ssh"):
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        new = add_missing_ports(text)
+        if new != text:
+            try:
+                tomllib.loads(new)
+            except tomllib.TOMLDecodeError:
+                continue  # never make a broken file worse
+            path.write_text(new)
+            changed.append(str(path.relative_to(base)))
+    return changed
+
+
 def unprivileged_port_start() -> int:
     try:
         return int(Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text())
@@ -419,15 +474,6 @@ def check(data: Data) -> list[Issue]:
             seen.add(cur.prev)
             cur = data.hosts[cur.prev]
 
-    from qc import vault
-
-    if vault.initialized():
-        have = set(vault.names())
-        for h in data.hosts.values():
-            if h.password and h.password not in have:
-                issues.append(Issue("warning", f"server '{h.name}': password '{h.password}' is not in the vault "
-                                               f"— add it in the Passwords tab or with qc pass add {h.password}"))
-
     for d in data.deploys.values():
         for st in d.steps:
             if st.on and not d.render(st.on):
@@ -437,12 +483,6 @@ def check(data: Data) -> list[Issue]:
                 issues.append(Issue("error", f"deploy '{d.name}': on = '{srv}': no such var in [vars]"))
             elif srv not in data.hosts:
                 issues.append(Issue("error", f"deploy '{d.name}': on = '{srv}': no such server"))
-    if vault.initialized():
-        for h in data.hosts.values():
-            if h.sudo_password and h.sudo_password not in have:
-                issues.append(Issue("warning", f"server '{h.name}': sudo_password '{h.sudo_password}' is not in "
-                                               f"the vault — qc pass add {h.sudo_password}"))
-
     from qc import ports
 
     low = unprivileged_port_start()
