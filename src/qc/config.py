@@ -7,7 +7,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from qc import account, creds as credmod, paths
+from qc import account, hosttext, paths
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # {{port}} is a placeholder in commands (any alphabet); {{.Names}} (docker) and {{json .}} are not placeholders
@@ -24,14 +24,15 @@ class Host:
     # hop: log in to that server and run ssh to this one there — for a bastion that does not allow port forwarding,
     # where ProxyJump (jump) cannot work. An interactive login only: no tunnels, scp or jumps through such a server.
     hop: str | None = None
-    # user / identity / password / sudo_password come from the cred that fits the server's address (creds.assign):
-    # your own first, then a shared one. password and sudo_password are cred references ("mine:<name>" /
-    # "shared:<name>", set only if the cred has a password), never the password itself.
-    identity: str | None = None
-    password: str | None = None
-    sudo_password: str | None = None  # the cred `qc deploy` types at a sudo prompt on this server
-    cred_source: str | None = None  # the cred the login comes from ("mine:<name>" / "shared:<name>"), password or not
-    sudo_source: str | None = None
+    # user / password / sudo_password / identity: from the server's entry in ssh/*.toml (the team's default), over it —
+    # field by field — from users/<you>/hosts.toml. On disk they are plain text (in git — encrypted, see gitfilter.py).
+    # A value that is still an armored age cipher is "no access": it is None here and listed in `locked`.
+    identity: str | None = field(default=None, repr=False)
+    password: str | None = field(default=None, repr=False)
+    sudo_password: str | None = field(default=None, repr=False)
+    cred_source: str = "system"  # "mine" if any of the four fields comes from your hosts.toml, otherwise "system"
+    sources: dict[str, str] = field(default_factory=dict)  # field → "system" | "mine" (only the fields that are set)
+    locked: dict[str, str] = field(default_factory=dict)  # field → "system" | "mine": still encrypted in the file
     options: dict[str, str] = field(default_factory=dict)
     description: str = ""
     group: str = ""  # menu folder: "prod/eu"
@@ -51,6 +52,25 @@ class Host:
     def prev(self) -> str | None:
         """The server on the way to this one: its jump host or its hop."""
         return self.jump or self.hop
+
+
+def password_warnings(h: Host, vault_info: dict | None, rejected: bool = False) -> list[str]:
+    """The ⚠ column of the Passwords tab. vault_info — the daemon's answer (initialized / unlocked / system), {} if down."""
+    v = vault_info or {}
+    out = []
+    for fld, scope in h.locked.items():
+        what = "sudo password" if fld == "sudo_password" else "password"
+        if not v.get("unlocked"):
+            out.append(f"{what} encrypted — unlock (qc unlock)")
+        elif scope == "system" and not v.get("system"):
+            out.append(f"{what} encrypted — no access to the team's key (ask a member: qc system add <you>)")
+        else:
+            out.append(f"{what}: address changed — confirm in the view (Ctrl+S)")
+    if not h.password and "password" not in h.locked:
+        out.append("no password")
+    if rejected:
+        out.append("rejected by the server")
+    return out
 
 
 def login_of(data: "Data", h: Host) -> str:
@@ -175,7 +195,6 @@ class Data:
     tunnels: dict[str, Tunnel] = field(default_factory=dict)
     commands: dict[str, Command] = field(default_factory=dict)
     deploys: dict[str, Deploy] = field(default_factory=dict)
-    creds: list[credmod.Cred] = field(default_factory=list)  # yours and the shared ones
     issues: list[Issue] = field(default_factory=list)  # file read errors
 
 
@@ -209,6 +228,45 @@ def _parse_remote(value) -> str | None:
     return None
 
 
+def _set_field(h: Host, key: str, value, source: str) -> None:
+    """One of user / password / sudo_password / identity from a file. An armored cipher is not a value."""
+    if value in (None, ""):
+        return
+    if hosttext.is_armored(value):
+        if key in hosttext.SECRETS:
+            setattr(h, key, None)  # an unreadable override hides the team's value too: it is not "the" password
+            h.sources.pop(key, None)
+            h.locked[key] = source
+        return
+    h.locked.pop(key, None)
+    setattr(h, key, str(value))
+    h.sources[key] = source
+    if source == "mine":
+        h.cred_source = "mine"
+
+
+def _overrides(data: "Data", base: Path, login: str, read) -> None:
+    """users/<login>/hosts.toml: your own user / password / sudo_password / identity, over the server's."""
+    path = account.hosts_file(login)
+    if not path.is_file():
+        return
+    doc = read(path)
+    rel = str(path.relative_to(base))
+    for name, o in ((doc or {}).get("hosts") or {}).items():
+        if not isinstance(o, dict):
+            continue
+        h = data.hosts.get(name)
+        if h is None:
+            data.issues.append(Issue("warning", f"{rel}: server '{name}' is not in ssh/ — the override is not used"))
+            continue
+        for k in hosttext.FIELDS:
+            _set_field(h, k, o.get(k), "mine")
+        extra = [k for k in o if k not in hosttext.FIELDS]
+        if extra:
+            data.issues.append(Issue("warning", f"{rel}: server '{name}': only {', '.join(hosttext.FIELDS)} can be "
+                                                f"overridden, not {', '.join(extra)}"))
+
+
 def load(base: Path | None = None) -> Data:
     base = base or paths.data_dir()
     data = Data()
@@ -239,12 +297,6 @@ def load(base: Path | None = None) -> Data:
             if not isinstance(h, dict) or not h.get("host"):
                 data.issues.append(Issue("error", f"{rel}: server '{name}' has no host field"))
                 continue
-            # logins and passwords live in creds (users/<login>/creds, shared/creds), a shared file only has addresses
-            shared = [k for k in account.CRED_FIELDS if h.get(k) not in (None, "")]
-            if shared:
-                data.issues.append(Issue("warning", f"{rel}: server '{name}': {', '.join(shared)} in a shared file "
-                                                    "are not used — logins and passwords are kept in Creds; "
-                                                    "qc moves the login into your cred when you save"))
             if not h.get("port"):
                 data.issues.append(Issue("warning", f"{rel}: server '{name}': port missing — qc writes 22 on save"))
             try:
@@ -254,18 +306,16 @@ def load(base: Path | None = None) -> Data:
                     options={str(k): str(v) for k, v in (h.get("options") or {}).items()},
                     description=h.get("description", ""), group=group, file=rel,
                 )
+                for k in hosttext.FIELDS:
+                    _set_field(obj, k, h.get(k), "system")
             except (TypeError, ValueError) as e:
                 data.issues.append(Issue("error", f"{rel}: server '{name}': {e}"))
                 continue
             add("server", data.hosts, name, obj, rel)
 
     login = account.current()
-    data.creds = credmod.load_all(login)
-    for level, text in credmod.assign(data.hosts, data.creds):
-        data.issues.append(Issue(level, text))
-    if login and account.hosts_file(login).is_file():
-        data.issues.append(Issue("warning", f"{account.USERS}/{login}/{account.HOSTS}: the old format, not used any "
-                                            "more — qc migrate turns it into creds"))
+    if login:
+        _overrides(data, base, login, read)
 
     for path in _files(base, "tunnels"):
         doc = read(path)

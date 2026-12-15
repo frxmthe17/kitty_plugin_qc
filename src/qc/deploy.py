@@ -2,9 +2,8 @@
 
 Every step runs in its own pseudo-terminal: progress bars, colours and questions work as in a normal terminal,
 and you can type into it (Ctrl+C stops the step). All output also goes to a log file.
-On a server with a sudo cred (a cred with use = sudo or both that fits it) the first sudo prompt of a step is answered
-from the vault;
-if sudo says the password is wrong, it is not sent again — the prompt is left to you.
+On a server that has a sudo_password (in its ssh/ entry or in your hosts.toml) the first sudo prompt of a step is
+answered with it; if sudo says the password is wrong, it is not sent again — the prompt is left to you.
 """
 from __future__ import annotations
 
@@ -107,7 +106,7 @@ def run_pty(argv: list[str], env: dict[str, str], log, sudo_secret: str | None =
                             sudo_sent = True
                             time.sleep(0.2)  # let sudo switch echo off on its terminal before the password goes in
                             os.write(master, sudo_secret.encode() + b"\n")
-                            shown = data + f"{DIM}(qc: typed from the vault){RESET}".encode()
+                            shown = data + f"{DIM}(qc: the saved password){RESET}".encode()
                         elif stdin_tty:
                             shown = data + f"{DIM}(qc: the saved password did not work — type it){RESET}".encode()
                         else:
@@ -149,8 +148,9 @@ def ask(question: str) -> bool:
         return False
 
 
-def run(name: str, ssh_env, get_secret) -> int:
-    """ssh_env(data, server) → env with passwords for logging in (or None); get_secret(cred ref) → a password."""
+def run(name: str, ssh_env, prepare) -> int:
+    """ssh_env(data, server) → env with passwords for logging in (or None); prepare(data, servers) → the data, after
+    asking to unlock if a password of those servers is still encrypted (it is loaded again then)."""
     data = config.load()
     d = data.deploys.get(name)
     if d is None:
@@ -183,16 +183,17 @@ def run(name: str, ssh_env, get_secret) -> int:
                  for st in d.steps]
 
     # passwords first: the master password is asked now, not in the middle of the deploy
+    servers = [d.render(srv, extra) for srv in d.servers()]
+    data = prepare(data, [n for srv in servers for n in vault.host_chain(data, srv)])
     envs, sudo = {}, {}
-    for srv in d.servers():
-        srv = d.render(srv, extra)
+    for srv in servers:
         envs[srv] = ssh_env(data, srv)
         h = data.hosts[srv]
         if h.sudo_password:
-            sudo[srv] = get_secret(h.sudo_password)
-        elif h.sudo_source:
-            say(f"{DIM}qc: the sudo cred '{h.sudo_source}' for {srv} has no password — type it at the prompt "
-                f"(qc cred set {h.sudo_source} saves it){RESET}")
+            sudo[srv] = h.sudo_password
+        elif "sudo_password" in h.locked:
+            say(f"{DIM}qc: the sudo password of {srv} is still encrypted — type it at the prompt "
+                f"(qc unlock decrypts it){RESET}")
 
     # local steps (scp, rsync to those servers) get the same passwords: every server of the deploy and its jump hosts
     local_env = None

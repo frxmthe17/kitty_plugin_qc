@@ -13,7 +13,7 @@ import signal
 import sys
 import time
 
-from qc import account, askpass, config, creds, paths, ports, settings, sshgen, vault
+from qc import account, askpass, config, gitfilter, paths, ports, settings, sshgen, vault
 
 # (what to look for in ssh output, what to show, whether to retry)
 # Login errors are not retried: it is pointless, and fail2ban on the server may ban our IP.
@@ -70,6 +70,10 @@ def host_chain_key(data: config.Data, name: str) -> tuple:
     return tuple(out)
 
 
+def _fp(secret: str) -> str:
+    return vault.fingerprint(secret)
+
+
 def timeout_hours() -> float:
     try:
         return float(settings.get("vault.timeout_hours"))
@@ -78,10 +82,10 @@ def timeout_hours() -> float:
 
 
 def locked_ok(d: "Daemon", st: "TunnelState") -> bool:
-    """Passwords from creds need the vault unlocked (unless the user already typed them this time);
-    passwords that are not saved anywhere are asked in the menu when ssh needs them."""
+    """A password that is still an encrypted cipher in its file needs the vault unlocked (unless the user already
+    typed it this time); passwords that are not saved anywhere are asked in the menu when ssh needs them."""
     locked = [h for h in vault.host_chain(d.data, st.spec.via)
-              if d.data.hosts[h].password and h not in st.manual]
+              if "password" in d.data.hosts[h].locked and h not in st.manual]
     return not (locked and d.keys is None)
 
 
@@ -147,9 +151,8 @@ class Daemon:
         self.tunnels: dict[str, TunnelState] = {}
         self.mtime: float | None = None
         self.stopping = asyncio.Event()
-        self.keys: vault.Keys | None = None  # unlocked keys (the account's and the shared one) or None
-        self.rejected: dict[str, dict] = {}  # cred ref → {"since", "mtime", "server", "login"}: ssh refused its password
-        self.cred_cache: dict[str, tuple[tuple, str]] = {}  # cred ref → (file mtime, verify() result)
+        self.keys: vault.Keys | None = None  # unlocked keys (the account's and the system one) or None
+        self.rejected: dict[str, dict] = {}  # server → {"since", "fp", "server", "login"}: ssh refused its password
         self.lock_at: float | None = None
         self.asked: dict[str, tuple[float, set[str]]] = {}  # askpass token → (time, servers already answered)
 
@@ -158,13 +161,13 @@ class Daemon:
     def scan_mtime(self) -> float:
         base, m = paths.data_dir(), 0.0
         me = account.current()
-        dirs = [base / "ssh", base / "tunnels", base / "shared" / "creds"]
+        dirs = [base / "ssh", base / "tunnels"]
         if me:
-            dirs.append(account.account_dir(me) / "creds")
+            dirs.append(account.account_dir(me))  # users/<me>/hosts.toml
         for d in dirs:
             try:
                 m = max(m, d.stat().st_mtime)  # deleting a file changes the folder mtime
-                for f in d.rglob("*"):
+                for f in ([d / account.HOSTS] if d.parent == base / account.USERS else d.rglob("*")):
                     if f.is_dir() or f.suffix == ".toml":
                         m = max(m, f.stat().st_mtime)
             except OSError:
@@ -252,7 +255,7 @@ class Daemon:
             return f"no server '{s.via}' in ~/qc/ssh", False
         if s.keep_open:
             if not locked_ok(self, st):
-                return "the password vault is locked — unlock it in the Creds tab or with qc unlock", True
+                return "the password vault is locked — unlock it in the Passwords tab or with qc unlock", True
             for other in self.tunnels.values():
                 if other is not st and other.spec.keep_open and other.spec.via == s.via \
                         and other.state in ("starting", "running"):
@@ -261,7 +264,7 @@ class Daemon:
         if s.local < config.unprivileged_port_start():
             return f"port {s.local} cannot be opened without root — use a port above 1024", False
         if not locked_ok(self, st):
-            return "the password vault is locked — unlock it in the Creds tab or with qc unlock", True
+            return "the password vault is locked — unlock it in the Passwords tab or with qc unlock", True
         for other in self.tunnels.values():
             if (other is not st and other.spec.local == s.local and ports.overlap(other.spec.bind, s.bind)
                     and other.state in ("starting", "running")):
@@ -380,23 +383,31 @@ class Daemon:
 
     # ---------- password vault ----------
 
-    def refresh_shared(self) -> None:
-        """The copy of the shared key may have appeared after the unlock (qc shared init / add, a sync):
+    def refresh_system(self) -> None:
+        """The copy of the system key may have appeared after the unlock (qc system init / add, a sync):
         it is encrypted to our key, which is in memory — no new master password needed."""
-        if self.keys is not None and self.keys.shared is None and vault.shared_access():
+        if self.keys is not None and self.keys.system is None and vault.system_access():
             try:
-                self.keys.shared = vault.shared_unlock(self.keys.mine)
+                self.keys.system = vault.system_unlock(self.keys.mine)
             except vault.VaultError:
                 pass
 
     def vault_state(self) -> dict:
-        self.refresh_shared()
+        self.refresh_system()
         return {"initialized": vault.initialized(), "unlocked": self.keys is not None, "lock_at": self.lock_at,
-                "shared": bool(self.keys and self.keys.shared is not None)}
+                "system": bool(self.keys and self.keys.system is not None)}
 
     def lock(self) -> None:
         self.keys, self.lock_at = None, None
-        self.cred_cache.clear()
+
+    def relay(self) -> list[str]:
+        """Files that came from git as ciphers are decrypted now (the keys are here). → the files."""
+        keys = self.keys
+        try:
+            return gitfilter.relay(paths.data_dir(), lambda cipher, scope: gitfilter.open_cipher(keys, cipher, scope))
+        except Exception as e:  # noqa: BLE001 — not worth stopping the daemon
+            log(f"relay of encrypted files failed: {e}")
+            return []
 
     async def unlock(self, password: str) -> dict:
         try:
@@ -405,83 +416,69 @@ class Daemon:
             return {"ok": False, "error": str(e)}
         hours = timeout_hours()
         self.keys, self.lock_at = keys, (time.time() + hours * 3600 if hours > 0 else None)
-        log("vault unlocked" + (" (with the shared key)" if keys.shared is not None else ""))
+        log("vault unlocked" + (" (with the system key)" if keys.system is not None else ""))
+        done = await asyncio.to_thread(self.relay)
+        if done:
+            log("decrypted: " + ", ".join(done))
+            self.reload()
         for st in self.tunnels.values():  # tunnels waiting for the vault — try right away
             if st.state == "retry":
                 st.wake.set()
-        return {"ok": True, **self.vault_state()}
+        return {"ok": True, "decrypted": done, **self.vault_state()}
 
-    def secret(self, ref: str) -> dict:
-        self.refresh_shared()
+    def decrypt(self, cipher: str, scope: str) -> dict:
+        """For the git filter (smudge): what is inside a cipher, if the unlocked keys open it."""
+        self.refresh_system()
         if self.keys is None:
             return {"ok": False, "error": "the password vault is locked", "locked": True}
-        try:
-            return {"ok": True, "secret": creds.password(ref, self.keys)}
-        except creds.CredError as e:
-            return {"ok": False, "error": str(e)}
+        payload = gitfilter.open_cipher(self.keys, cipher, scope)
+        return {"ok": True, "payload": payload} if payload else {"ok": False, "error": "no access to this cipher"}
 
-    def cred_states(self) -> dict[str, str]:
-        """creds.verify() of every cred (cached by file time): the menu's ⚠ column. Empty while locked."""
-        self.refresh_shared()
+    def reseal(self, server: str, scope: str | None) -> dict:
+        """The address of a server changed and its password stayed encrypted for the old one (smudge left the cipher):
+        the owner confirms — the cipher is opened without the address check and written as plain text; the next
+        commit encrypts it again for the new address."""
+        self.refresh_system()
         if self.keys is None:
-            return {}
-        out = {}
-        for c in self.data.creds:
-            if c.problem:
+            return {"ok": False, "error": "the password vault is locked", "locked": True}
+        from qc import hosttext
+
+        done = []
+        for rel in gitfilter.filter_files(paths.data_dir()):
+            if scope and gitfilter.scope_of(rel) != scope:
                 continue
+            path = paths.data_dir() / rel
             try:
-                mt = c.file.stat().st_mtime_ns
+                text = path.read_text()
             except OSError:
                 continue
-            mt = (mt, self.keys.shared is not None)  # a state of a shared cred changes when its key arrives
-            hit = self.cred_cache.get(c.ref)
-            if not hit or hit[0] != mt:
-                hit = (mt, creds.verify(c, self.keys))
-                self.cred_cache[c.ref] = hit
-            out[c.ref] = hit[1]
-        return out
+            new = text
+            for a in reversed(hosttext.scan(text)):
+                if a.server != server or a.key not in hosttext.SECRETS or not hosttext.is_armored(a.value):
+                    continue
+                payload = gitfilter.open_cipher(self.keys, a.value, gitfilter.scope_of(rel))
+                if payload and payload.get("server") == server and payload.get("field") == a.key:
+                    new = hosttext.replace_value(new, a, hosttext.q(str(payload.get("value", ""))))
+            if new != text:
+                path.write_text(new)
+                done.append(rel)
+        return {"ok": True, "files": done} if done else {"ok": False, "error": "nothing to confirm for this server"}
 
     def rejected_refs(self) -> dict[str, dict]:
-        """Creds whose saved password ssh refused (until the cred file changes)."""
-        for ref, info in list(self.rejected.items()):
-            try:
-                if creds.get(ref).file.stat().st_mtime_ns != info["mtime"]:
-                    del self.rejected[ref]
-            except (creds.CredError, OSError):
-                del self.rejected[ref]
+        """Servers whose saved password ssh refused (until the password changes)."""
+        for name, info in list(self.rejected.items()):
+            h = self.data.hosts.get(name)
+            if not h or not h.password or _fp(h.password) != info["fp"]:
+                del self.rejected[name]
         return self.rejected
 
-    def mark_rejected(self, ref: str | None, server: str, login: str) -> None:
-        if not ref:
+    def mark_rejected(self, server: str | None, login: str) -> None:
+        h = self.data.hosts.get(server) if server else None
+        if not h or not h.password:
             return
-        try:
-            mt = creds.get(ref).file.stat().st_mtime_ns
-        except (creds.CredError, OSError):
-            return
-        if ref not in self.rejected:
-            log(f"the saved password of {ref} was rejected by {login}")
-        self.rejected[ref] = {"since": time.time(), "mtime": mt, "server": server, "login": login}
-
-    def cred_op(self, req: dict) -> dict:
-        """Changes of a cred that need the keys: take / push / refresh / reseal (see creds.py)."""
-        op, ref = str(req.get("op", "")), str(req.get("ref", ""))
-        self.refresh_shared()
-        if self.keys is None:
-            return {"ok": False, "error": "the password vault is locked", "locked": True}
-        try:
-            if op == "take":
-                c = creds.take(ref, self.keys)
-            elif op == "push":
-                c = creds.push(ref, self.keys, overwrite=bool(req.get("overwrite")))
-            elif op == "refresh":
-                c = creds.refresh(ref, self.keys)
-            elif op == "reseal":
-                return {"ok": True, "changed": creds.reseal(ref, self.keys)}
-            else:
-                return {"ok": False, "error": f"unknown cred operation {op!r}"}
-        except (creds.CredError, vault.VaultError) as e:
-            return {"ok": False, "error": str(e)}
-        return {"ok": True, "ref": c.ref}
+        if server not in self.rejected:
+            log(f"the saved password of {server} was rejected by {login}")
+        self.rejected[server] = {"since": time.time(), "fp": _fp(h.password), "server": server, "login": login}
 
     async def answer_askpass(self, prompt: str, chain: list[str], token: str, tunnel: str = "") -> dict:
         if self.scan_mtime() != self.mtime:
@@ -501,19 +498,20 @@ class Daemon:
             _, done = self.asked.setdefault(token, (now, {}))
             times = done.get(key, 0)
             done[key] = times + 1
-        entry = self.data.hosts[host].password if host else None
+        h = self.data.hosts.get(host) if host else None
+        entry = h.password if h else None  # the saved password (None: none, or still encrypted in its file)
 
         if entry and 0 < times < 99 and (st is None or key not in st.manual):
-            self.mark_rejected(entry, host or key, login)
-        if st is None:  # qc ssh: only the vault, and a saved password is never sent twice (fail2ban)
+            self.mark_rejected(host, login)
+        if st is None:  # qc ssh: only the saved password, and it is never sent twice (fail2ban)
             if times:
                 return {"ok": False, "error": f"the saved password for '{key}' was rejected — not trying again"}
             if not entry:
+                if h and "password" in h.locked:
+                    return {"ok": False, "locked": True, "error": f"the password of '{host}' is encrypted — "
+                                                                  "unlock it in the Passwords tab or with qc unlock"}
                 return {"ok": False, "error": f"no server with a saved password for the prompt {prompt.strip()!r}"}
-            r = self.secret(entry)
-            if r.get("locked"):
-                r["error"] = "the password vault is locked — unlock it in the Creds tab or with qc unlock"
-            return r
+            return {"ok": True, "secret": entry}
 
         if parsed is None:  # a one-time code and the like: ask the user, never keep it
             secret = await self.ask_user(st, key, prompt.strip(), failed=times > 0, entry=None)
@@ -525,17 +523,15 @@ class Daemon:
             if key in st.manual:  # typed earlier for this tunnel (reconnect)
                 st.used.add(key)
                 return {"ok": True, "secret": st.manual[key]}
-            if entry and self.keys is not None:
-                r = self.secret(entry)
-                if r.get("ok"):
-                    return r
+            if entry:
+                return {"ok": True, "secret": entry}
         else:
             st.manual.pop(key, None)  # the previous answer (saved or typed) was wrong — the saved one is not resent
         if times >= 99:
             return {"ok": False, "error": "nothing was entered"}
         if times >= 3:
             return {"ok": False, "error": f"3 wrong passwords for {login} — stopped (fail2ban)"}
-        secret = await self.ask_user(st, key, login, failed=times > 0, entry=entry or host)
+        secret = await self.ask_user(st, key, login, failed=times > 0, entry=host)
         if secret is None:
             if token:
                 self.asked[token][1][key] = 99  # cancelled — do not ask again in this connection
@@ -571,9 +567,9 @@ class Daemon:
                 continue
             server = key if key in self.data.hosts else None
             h = self.data.hosts.get(server) if server else None
-            ref = h.cred_source if h else None  # the cred of this server: its password is updated
-            out.append({"host": key, "server": server, "login": st.logins.get(key, key), "cred": ref,
-                        "update": bool(ref), "secret": st.manual[key]})
+            out.append({"host": key, "server": server, "login": st.logins.get(key, key),
+                        "source": (h.sources.get("password") if h else None) or "",  # whose password is updated
+                        "update": bool(h and h.password), "secret": st.manual[key]})
         st.unsaved.clear()
         return out
 
@@ -613,7 +609,6 @@ class Daemon:
                 "tunnels": [st.to_dict() for st in self.tunnels.values()],
                 "issues": [{"level": i.level, "text": i.text} for i in self.issues],
                 "vault": self.vault_state(),
-                "creds": self.cred_states(),
                 "rejected": self.rejected_refs(),
             }
         if cmd == "vault":
@@ -624,10 +619,15 @@ class Daemon:
             self.lock()
             log("vault locked")
             return {"ok": True, **self.vault_state()}
-        if cmd == "secret":
-            return self.secret(str(req.get("name", "")))
-        if cmd == "cred":
-            return await asyncio.to_thread(self.cred_op, req)
+        if cmd == "relay":
+            done = await asyncio.to_thread(self.relay) if self.keys is not None else []
+            if done:
+                self.reload()
+            return {"ok": True, "files": done, **self.vault_state()}
+        if cmd == "decrypt":
+            return self.decrypt(str(req.get("cipher", "")), str(req.get("scope", "")))
+        if cmd == "reseal":
+            return await asyncio.to_thread(self.reseal, str(req.get("server", "")), req.get("scope") or None)
         if cmd == "askpass":
             return await self.answer_askpass(str(req.get("prompt", "")), list(req.get("chain") or []),
                                              str(req.get("token", "")), str(req.get("tunnel", "")))

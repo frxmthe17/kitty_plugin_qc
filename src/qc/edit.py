@@ -8,14 +8,18 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from qc import account, config, creds, paths, settings, sshgen
+from qc import account, config, hosttext, paths, settings, sshgen
 
 # menu section → (folder in ~/qc, TOML table, template for a new entry)
 SECTIONS = {
     "ssh": ("ssh", "hosts", '''
 [hosts.{name}]
-host = ""                 # address (shared: everybody gets the server; the login and password are a cred, Creds tab)
+host = ""                 # address
 port = 22                 # always written
+user = ""                 # the login; yours instead of the team's — users/<you>/hosts.toml (Passwords tab)
+password = ""             # plain text on disk, encrypted in git (the team's key); Ctrl+P in Passwords sets it too
+# sudo_password = ""      # typed at a sudo prompt by `qc deploy`
+# identity = "~/.ssh/id_ed25519"
 # jump = ""               # jump host (= ssh -J)
 # hop = ""                # or: log in to that server and run ssh there (its sshd forbids forwarding, -J fails)
 description = ""
@@ -52,7 +56,7 @@ echo build here
 
 [[steps]]
 name = "install"
-on = "{{{{server}}}}"         # a server from ssh/; a sudo cred (use = "sudo") on it types the sudo password
+on = "{{{{server}}}}"         # a server from ssh/; its sudo_password is typed at the sudo prompt
 confirm = "Install?"      # asked before the step
 run = """
 echo on the server
@@ -134,9 +138,6 @@ def find_any(data: config.Data, what: str) -> tuple[str, list[Path], int | None]
             path, line = locate(data, tab, what)
             return tab, [path], line
     base = paths.data_dir()
-    for c in data.creds:
-        if what in (c.name, c.ref):
-            return "cred", [c.file], None
     p = Path(what).expanduser()
     for cand in (p, base / what, base / f"{what}.toml"):
         if cand.is_file():
@@ -263,16 +264,8 @@ def after_edit(files: list[Path], message: str) -> Result:
             pass
     notes: list[str] = []
     try:
-        notes = account.absorb()  # logins typed into shared files go into a cred of whoever saved them
-    except Exception:  # noqa: BLE001
-        pass
-    try:
         config.ensure_ports()  # port = 22 where a server has none
     except OSError:
-        pass
-    try:
-        creds.seal_plain()  # a password typed into a cred file is encrypted at once
-    except Exception:  # noqa: BLE001
         pass
     data = config.load()
     mine = {n for store in (data.hosts, data.tunnels, data.commands, data.deploys)
@@ -296,8 +289,8 @@ def after_edit(files: list[Path], message: str) -> Result:
     try:
         if sync.is_repo():
             committed = sync.commit_local(message)
-    except Exception:  # the commit is optional: the edit is already on disk and goes out with qc sync
-        pass
+    except Exception as e:  # the edit is on disk; qc sync commits it later — unless the filter refuses (no key)
+        notes.append(f"not committed: {e}")
     return Result(True, committed=committed, notes=notes)
 
 
@@ -311,63 +304,39 @@ def snapshot(files: list[Path]) -> dict[Path, float]:
     return out
 
 
-# ---------- creds edited in the editor ----------
+# ---------- passwords ----------
 
-def is_cred_file(path: Path) -> bool:
-    p = path.resolve()
-    try:
-        if p.parent == creds.shared_dir().resolve():
-            return True
-        return bool(account.current()) and p.parent == creds.mine_dir().resolve()
-    except (OSError, creds.CredError):
-        return False
-
-
-def cred_signature(path: Path) -> tuple | None:
-    """What a re-seal depends on: the plain part and the encrypted one."""
-    if not path.is_file():
-        return None
-    c = creds.read_file(path, creds.MINE)
-    return (str(sorted(creds.open_part(c).items(), key=str)), c.cipher, c.problem)
-
-
-def cred_snapshot(files: list[Path]) -> dict[Path, tuple | None]:
-    return {f: cred_signature(f) for f in files if is_cred_file(f)}
-
-
-def creds_to_reseal(before: dict[Path, tuple | None]) -> list[str]:
-    """References of the creds whose plain part was changed in the editor: their encrypted copy of it must be
-    refreshed (that needs the keys). A plain-text password typed in is encrypted here and now (public key only)."""
-    try:
-        creds.seal_plain()
-    except Exception:  # noqa: BLE001
-        pass
-    out = []
-    for f, sig in before.items():
-        if not f.is_file():
-            continue
-        now = cred_signature(f)
-        if now != sig and now and not now[2]:
-            scope = creds.SHARED if f.resolve().parent == creds.shared_dir().resolve() else creds.MINE
-            out.append(f"{scope}:{f.stem}")
-    return out
-
-
-def remember_password(data: config.Data, server: str, secret: str, login: str = "") -> str:
-    """Save a typed password: into the cred that fits the server (a shared one — for everybody), or, if there is
-    none, into a new cred of yours for the server's address. Returns what was done."""
+def set_secret(data: config.Data, server: str, field: str, value: str, scope: str) -> str:
+    """Write a password (field: password | sudo_password) of a server into the team's file (scope "system") or
+    into your own users/<you>/hosts.toml (scope "mine"). Plain text on disk — the git filter encrypts it on commit.
+    Returns what was done. Refuses early if the commit would not be able to encrypt it."""
     h = data.hosts.get(server)
     if h is None:
-        raise creds.CredError(f"no server '{server}'")
-    if h.cred_source:
-        creds.set_password(h.cred_source, secret)
-        who = "everybody's (shared)" if h.cred_source.startswith("shared:") else "your"
-        return f"password of the cred {h.cred_source} updated ({who})"
-    user = h.user or login.split("@")[0]
-    taken = {c.name for c in data.creds if c.scope == creds.MINE}
-    name, n = server, 1
-    while name in taken:
-        n += 1
-        name = f"{server}-{n}"
-    creds.create(creds.MINE, name, user, [creds.addr_of(h)], secret)
-    return f"cred '{name}' created: {user} at {creds.addr_of(h)}"
+        raise EditError(f"no server '{server}'")
+    if field not in hosttext.SECRETS:
+        raise EditError(f"field: {', '.join(hosttext.SECRETS)}")
+    from qc import vault
+
+    if scope == "system":
+        if not vault.system_initialized():
+            raise EditError("the team's key is not set up — qc system init (or set your own password: scope mine)")
+        path = paths.data_dir() / h.file
+    else:
+        me = account.current()
+        if not me or not vault.initialized():
+            raise EditError("not logged in — qc login <login>")
+        path = account.hosts_file(me)
+    text = path.read_text() if path.exists() else ""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(hosttext.set_field(text, server, field, value))
+    what = "sudo password" if field == "sudo_password" else "password"
+    who = "the team's — everybody gets it with the next sync" if scope == "system" else "yours"
+    return f"{what} of {server} saved in {path.relative_to(paths.data_dir())} ({who})"
+
+
+def default_scope(h: config.Host, field: str = "password") -> str:
+    """Where a typed password goes: where the current one comes from; no password — yours if you are logged in."""
+    src = h.sources.get(field)
+    if src:
+        return src
+    return "mine" if account.current() else "system"
