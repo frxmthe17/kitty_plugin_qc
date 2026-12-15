@@ -24,6 +24,12 @@ TREE_TABS = ("ssh", "tun", "cmd", "dep")  # folder-based tabs; passwords and set
 UP = ".."
 TUN_ICONS = {"running": ("●", "green"), "starting": ("◐", "yellow"), "retry": ("↻", "yellow"),
              "error": ("✗", "red"), "stopped": ("○", "dim"), "password": ("?", "yellow")}
+TAB_HINTS = {
+    "ssh": "Tab next tab · Ctrl+N new · Ctrl+S sync",
+    "tun": "Tab next tab · Ctrl+N new · Ctrl+R restart · Ctrl+L log · Ctrl+S sync",
+    "cmd": "Tab next tab · Ctrl+N new · Ctrl+S sync",
+    "dep": "Tab next tab · Ctrl+N new · Ctrl+S sync",
+}
 ACTIVE = ("running", "starting", "retry", "password")
 
 
@@ -37,6 +43,8 @@ def dir_label(name: str) -> Text:
 
 class SearchInput(Input):
     """Search box. When empty: ← and Backspace go up a folder, → enters the folder under the cursor."""
+
+    BINDINGS = [Binding("enter", "app.activate", "open")]  # shown in the footer (the search box has the focus)
 
     def action_cursor_left(self, select: bool = False) -> None:
         if not self.value:
@@ -130,12 +138,12 @@ class PassScreen(ModalScreen[None]):
     BINDINGS = [
         Binding("escape", "close", "close"),
         Binding("q", "close", show=False),
-        Binding("ctrl+r", "reveal", "show/hide password"),
-        Binding("1", "copy_login", "copy login"),
-        Binding("2", "copy_password", "copy password"),
-        Binding("3", "copy_address", "copy address"),
-        Binding("ctrl+s", "confirm", "confirm change"),
-        Binding("ctrl+p", "new_password", "new password"),
+        Binding("ctrl+r", "reveal", "show/hide password", show=False),
+        Binding("1", "copy_login", "login"),
+        Binding("2", "copy_password", "password"),
+        Binding("3", "copy_address", "address"),
+        Binding("ctrl+s", "confirm", "confirm"),
+        Binding("ctrl+p", "new_password", "new password", show=False),
     ]
 
     def __init__(self, server: str) -> None:
@@ -187,6 +195,12 @@ class PassScreen(ModalScreen[None]):
         if h.locked and app.vault_info.get("unlocked"):
             hint += " · Ctrl+S confirm the new address"
         self.query_one("#cred-hint", Label).update(hint + " · Esc close")
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "confirm":  # shown only when there is an "address changed" to confirm
+            h = self.host()
+            return bool(h and h.locked and self.app.vault_info.get("unlocked"))
+        return True
 
     def action_close(self) -> None:
         self.shown = False
@@ -250,26 +264,26 @@ class QcApp(App[tuple | None]):
     .title { text-style: bold; }
     """
     BINDINGS = [
-        Binding("tab", "tab(1)", "next tab", priority=True),
+        Binding("tab", "tab(1)", "next tab", show=False, priority=True),
         Binding("shift+tab", "tab(-1)", show=False, priority=True),
         *[Binding(f"f{i + 1}", f"goto('{t}')", show=False) for i, t in enumerate(TABS)],
-        Binding("enter", "activate", "select"),
+        Binding("enter", "activate", "open"),
         Binding("up", "cursor(-1)", show=False),
         Binding("down", "cursor(1)", show=False),
         Binding("pageup", "cursor(-10)", show=False),
         Binding("pagedown", "cursor(10)", show=False),
-        Binding("ctrl+e", "edit", "edit (vim)", priority=True),
-        Binding("ctrl+n", "new", "new entry", priority=True),
+        Binding("ctrl+e", "edit", "edit", priority=True),
+        Binding("ctrl+n", "new", "new entry", show=False, priority=True),
         Binding("ctrl+u", "tunnels('up')", "start", priority=True),
         Binding("ctrl+d", "tunnels('down')", "stop", priority=True),
-        Binding("ctrl+r", "restart", "tunnel: restart"),
-        Binding("ctrl+l", "logs", "tunnel: log"),
+        Binding("ctrl+r", "restart", "tunnel: restart", show=False),
+        Binding("ctrl+l", "logs", "tunnel: log", show=False),
         Binding("ctrl+p", "pass_password", "set password", priority=True),
-        Binding("ctrl+t", "pass_type", "type into window", priority=True),
-        Binding("ctrl+k", "pass_mine", "make mine", priority=True),
-        Binding("ctrl+o", "pass_system", "make shared", priority=True),
-        Binding("ctrl+l", "lock", "lock vault"),
-        Binding("ctrl+s", "sync", "sync"),
+        Binding("ctrl+t", "pass_type", "type into window", show=False, priority=True),
+        Binding("ctrl+k", "pass_mine", "make mine", show=False, priority=True),
+        Binding("ctrl+o", "pass_system", "make shared", show=False, priority=True),
+        Binding("ctrl+l", "lock", "lock vault", show=False),
+        Binding("ctrl+s", "sync", "sync", show=False),
         Binding("backspace", "up", show=False),  # when the table has focus (clicked with the mouse)
         Binding("escape", "escape", "quit"),
         Binding("ctrl+q", "quit_menu", show=False, priority=True),
@@ -413,7 +427,9 @@ class QcApp(App[tuple | None]):
     def set_path(self, tab: str) -> None:
         q = self.query_one("#search", Input).value.strip()
         path = "/" + (self.cwd[tab] + "/" if self.cwd[tab] else "")
-        self.query_one(f"#p-{tab}", Static).update(path + (f"  — searching '{q}' here and below" if q else ""))
+        hint = TAB_HINTS.get(tab, "")
+        self.query_one(f"#p-{tab}", Static).update(path + (f"  — searching '{q}' here and below" if q else "")
+                                                   + (f"    [{hint}]" if hint else ""))
 
     def render_ssh(self) -> None:
         hosts = list(self.data.hosts.values())
@@ -605,6 +621,8 @@ class QcApp(App[tuple | None]):
         tab = self.query_one(TabbedContent).active if self.is_mounted else "ssh"
         if action in ("tunnels", "restart", "logs"):
             return tab == "tun"
+        if action == "pass_password":
+            return tab == "pass"
         if action == "new":
             return tab in TREE_TABS
         if action == "pass_type":

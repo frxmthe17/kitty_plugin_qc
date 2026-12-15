@@ -26,6 +26,14 @@ search looks in the current folder and below.
   hop is typed by hand. A hop may itself be reached by hop (`db` hop `app`, `app` hop `bastion`): qc nests the
   commands — `ssh -t app 'ssh -t db'` on the bastion.
 
+## Keys
+The footer shows only the main keys: Enter open, Ctrl+E edit, Esc quit; Tunnels also Ctrl+U start / Ctrl+D stop;
+Passwords also Ctrl+P set password; in a password view `1` login, `2` password, `3` address, Esc close (Ctrl+S
+confirm appears when an address changed). The others work but are not in the footer; each tab's header lists them:
+Tab / F1–F6 switch tabs, Ctrl+N new entry, Ctrl+S sync, Ctrl+R restart a tunnel (show a password in the view),
+Ctrl+L tunnel log (lock the vault in Passwords), Ctrl+T type the password into the kitty window,
+Ctrl+K make a server's login mine, Ctrl+O make it shared.
+
 ## Deploy
 The Deploy tab runs scripts you used to type by hand: `deploy/<folder>/<name>.toml`, one file = one deploy.
 Steps run one after another — on this computer (`local = "…"`) or on a server from `ssh/` (`on = "server"`,
