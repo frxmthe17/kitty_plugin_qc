@@ -11,8 +11,8 @@ search looks in the current folder and below.
 - `Ctrl+E` — edit in vim (an entry — cursor on its line; a folder — its files), `Ctrl+N` — new entry in the folder.
 - Connections show who you log in as: Login — the login of the cred that fits the server and where it comes from
   (`alice · mine`, `alice · shared`; dim — no cred fits: `Ctrl+N` in the Creds tab adds one), Via — the jump host or
-  hop with its login (`me@bastion (hop)`). `Ctrl+E` on a server opens the cred that fits it as a second vim tab
-  (none fits — nothing is added). `qc ssh` prints the chain of logins before connecting.
+  hop with its login (`me@bastion (hop)`). `Ctrl+E` on an entry opens only its own file (the cred of a server —
+  `Ctrl+E` in the Creds tab). `qc ssh` prints the chain of logins before connecting.
   After you exit, the file is checked: on an error it offers to reopen the file at that line; if all is well —
   a commit in `~/qc`. Editor: `qc config edit.editor <command>`, otherwise `$VISUAL`/`$EDITOR`/vim.
 - Commands: one file = one command — `commands/<folder>/<name>.toml` (`title`, `run`, `tags`, `description`).

@@ -306,7 +306,6 @@ class QcApp(App[tuple | None]):
         self.vault_info: dict = {}  # from the daemon: initialized, unlocked, lock_at
         self.prompted: set[tuple] = set()  # (tunnel, ask time) — password questions already shown
         self.saving: set[str] = set()  # tunnels whose "save the password?" questions are on screen
-        self.edit_line2: int | None = None  # Ctrl+E on a server: the line in the cred file (2nd vim tab)
         self.cred_state: dict[str, str] = {}  # from the daemon (unlocked only): verify() of every cred
         self.rejected: dict[str, dict] = {}   # creds whose saved password ssh refused
         self.told_rejected: set[tuple] = set()
@@ -1509,11 +1508,7 @@ class QcApp(App[tuple | None]):
             full = f"{cwd}/{key[2:]}" if cwd else key[2:]
             return edit.dir_files(self.data, tab, full), None, f"/{full}/"
         path, line = edit.locate(self.data, tab, key)
-        d = self.data.deploys.get(key) if tab == "dep" else None
-        if d and d.template_file:
-            return [path, paths.data_dir() / d.template_file], line, key  # the deploy and its template as vim tabs
-        files, self.edit_line2 = edit.with_account(self.data, tab, key, [path])
-        return files, line, key  # a server: the shared file and the account's logins as vim tabs
+        return [path], line, key  # an entry: only its own file
 
     def action_edit(self) -> None:
         tab = self.tab
@@ -1538,8 +1533,7 @@ class QcApp(App[tuple | None]):
             self.action_new()
             return
         files, line, what = target
-        line2, self.edit_line2 = self.edit_line2, None
-        self.open_editor(files, line, what, line2=line2)
+        self.open_editor(files, line, what)
 
     def action_new(self) -> None:
         tab = self.tab
@@ -1585,10 +1579,9 @@ class QcApp(App[tuple | None]):
             return
         self.open_editor([draft.path], draft.line, draft.name, draft=draft)
 
-    def open_editor(self, files: list, line: int | None, what: str, draft=None, commit: bool = True,
-                    line2: int | None = None) -> None:
+    def open_editor(self, files: list, line: int | None, what: str, draft=None, commit: bool = True) -> None:
         try:
-            cmd = edit.editor_cmd(files, line, line2)
+            cmd = edit.editor_cmd(files, line)
         except edit.EditError as e:
             if draft:
                 draft.rollback_if_untouched()

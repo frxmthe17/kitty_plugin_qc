@@ -615,11 +615,10 @@ def do_edit(what: str | None) -> None:
     data = config.load()
     try:
         if what:
-            tab, files, line = edit.find_any(data, what)
-            files, extra = edit.with_account(data, tab, what, files)
+            _, files, line = edit.find_any(data, what)
         else:
-            files, line, extra = [paths.data_dir()], None, None
-        cmd = edit.editor_cmd(files, line, extra)
+            files, line = [paths.data_dir()], None
+        cmd = edit.editor_cmd(files, line)
     except edit.EditError as e:
         die(str(e))
     while True:

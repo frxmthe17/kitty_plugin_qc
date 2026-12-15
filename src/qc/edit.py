@@ -74,15 +74,13 @@ def is_vim(cmd: list[str]) -> bool:
     return Path(cmd[0]).name in ("vim", "nvim", "vi", "gvim", "vimx")
 
 
-def editor_cmd(files: list[Path], line: int | None = None, line2: int | None = None) -> list[str]:
-    """line — in the first file; line2 — in the second (vim tabs only)."""
+def editor_cmd(files: list[Path], line: int | None = None) -> list[str]:
     cmd = editor()
     if not shutil.which(cmd[0]):
         raise EditError(f"editor '{cmd[0]}' not found: install vim or set qc config edit.editor <command>")
     args = [str(f) for f in files]
     if len(files) > 1 and is_vim(cmd):
-        go = f"tabnext 2 | {line2 or 1} | tabfirst" + (f" | {line}" if line else "")
-        return [*cmd, "-p", "-c", go, *args]  # several files open as tabs
+        return [*cmd, "-p", *args]  # a folder: its files open as tabs
     return [*cmd, *([f"+{line}"] if line else []), *args]
 
 
@@ -114,21 +112,6 @@ def locate(data: config.Data, tab: str, name: str) -> tuple[Path, int | None]:
     if tab in ONE_PER_FILE:
         return path, None
     return path, entry_line(path, SECTIONS[tab][1], name)
-
-
-def with_account(data: config.Data, tab: str, name: str, files: list[Path]) -> tuple[list[Path], int | None]:
-    """A server's login and password are in a cred, not in the shared file: open the cred that fits the server
-    next to it (a second vim tab). No cred — nothing is added. → (files, line in the 2nd file)."""
-    if tab != "ssh" or name not in data.hosts:
-        return files, None
-    ref = data.hosts[name].cred_source
-    if not ref:
-        return files, None
-    try:
-        path = creds.path_of(*creds.parse_ref(ref))
-    except creds.CredError:
-        return files, None
-    return ([*files, path], 1) if path.is_file() else (files, None)
 
 
 def dir_files(data: config.Data, tab: str, d: str) -> list[Path]:
