@@ -137,8 +137,9 @@ def git(*args: str, check: bool = True, timeout: int = 60, cwd=None) -> subproce
         raise SyncError(f"git {args[0]}: no response for {timeout} s — no network?") from None
     if check and r.returncode != 0:
         lines = [ln.strip() for ln in (r.stderr or r.stdout).splitlines() if ln.strip()]
-        main = next((ln for ln in lines if ln.lower().startswith(("fatal:", "error:", "remote: error"))),
-                    lines[0] if lines else f"exit code {r.returncode}")
+        main = next((ln for ln in lines if ln.startswith("qc-git-filter:")), None) or \
+            next((ln for ln in lines if ln.lower().startswith(("fatal:", "error:", "remote: error"))),
+                 lines[0] if lines else f"exit code {r.returncode}")
         raise SyncError(f"git {args[0]}: {main}")
     return r
 
@@ -166,14 +167,14 @@ def branch() -> str:
 
 def _foreign_paths(staged: list[str]) -> list[str]:
     """Changes in other people's account folders (users/<other>/…): nobody but the owner writes there.
-    shared/ (the team's creds and key copies) is open to everybody."""
+    users/system/ (the team's key and its copies for the members) is open to everybody."""
     from qc import account
 
     me = account.current()
     out = []
     for p in staged:
         parts = p.split("/")
-        if len(parts) > 2 and parts[0] == account.USERS and parts[1] != me:
+        if len(parts) > 2 and parts[0] == account.USERS and parts[1] not in (me, account.SYSTEM):
             out.append(p)
     return out
 
@@ -197,31 +198,24 @@ def _put_back(foreign: list[str]) -> str:
 
 
 def commit_local(message: str) -> bool:
-    from qc import account, config, creds
+    """Commit everything. The git filter encrypts the passwords on the way in; if it cannot (no key), the commit fails
+    with its message — a plain password never reaches git."""
+    from qc import config, gitfilter
 
-    try:
-        account.absorb()  # logins in shared files → a cred of the account of whoever saved them
-    except Exception:  # noqa: BLE001 — the commit goes on without it
-        pass
     try:
         config.ensure_ports()  # port = 22 where a server has none
     except OSError:
         pass
-    unsealed: list[str] = []
     try:
-        unsealed = creds.seal_plain()[1]  # a password typed into a cred file by hand is encrypted before it is committed
-    except Exception:  # noqa: BLE001
+        gitfilter.install(paths.data_dir())
+    except OSError:
         pass
     git("add", "-A")
-    if unsealed:
-        git("reset", "-q", "--", *unsealed, check=False)  # a plain-text password never goes to git
     staged = git("diff", "--cached", "--name-only", "-z", check=False).stdout.split("\0")
     foreign = _foreign_paths([p for p in staged if p])
     if foreign:
         kept = _put_back(foreign)
         _log(f"⚠ not committed — other accounts' files: {', '.join(foreign)} (copy: {kept})")
-    if unsealed:
-        _log(f"⚠ not committed — plain-text password that could not be encrypted: {', '.join(unsealed)}")
     if git("diff", "--cached", "--quiet", check=False).returncode == 0:
         return False
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -329,9 +323,15 @@ def set_remote_only(url: str) -> None:
 
 
 def _after_change() -> None:
-    """After pulling: rebuild ssh_config (the daemon notices file changes on its own)."""
-    from qc import config, sshgen
+    """After pulling: the filter is in place, ciphers brought by git are decrypted (if the daemon is unlocked),
+    ssh_config is rebuilt (the daemon notices file changes on its own)."""
+    from qc import config, gitfilter, sshgen
 
+    try:
+        gitfilter.install(paths.data_dir())
+        gitfilter.relay(paths.data_dir(), gitfilter.daemon_decrypt)
+    except Exception:  # noqa: BLE001 — a failed relay only leaves the ciphers until the next unlock
+        pass
     try:
         sshgen.write(config.load())
     except OSError:
@@ -380,55 +380,77 @@ def _counts(br: str) -> tuple[int, int]:
     return int(behind), int(ahead)
 
 
-def _is_shared_cred(rel: str) -> bool:
-    parts = rel.split("/")
-    return len(parts) == 3 and parts[0] == "shared" and parts[1] == "creds" and parts[2].endswith(".toml")
+def _mergeable(rel: str) -> bool:
+    """Files a conflict in which qc settles itself: the servers' entries and the team's key folder."""
+    return (rel.startswith("ssh/") and rel.endswith(".toml")) or rel.startswith("users/system/")
 
 
-def _updated_of(text: str):
-    import tomllib
+def _merge_sections(base: str | None, ours: str | None, theirs: str | None) -> tuple[str, list[tuple[str, str]]]:
+    """Three-way merge of a servers' file by [hosts.<name>] tables: a table changed by one side only — that change;
+    by both — ours wins (the last write is the local one) and theirs is returned as lost. The texts are what git
+    holds (passwords are ciphers there; an unchanged table is the same text on every side)."""
+    from qc import hosttext
 
-    from qc import creds
+    def parts(text):
+        return dict(hosttext.sections(text)) if text is not None else {}
 
-    try:
-        return creds.parse_ts(tomllib.loads(text).get("updated"))
-    except tomllib.TOMLDecodeError:
-        return None
+    b, o, t = parts(base), parts(ours), parts(theirs)
+    order = [k for k, _ in hosttext.sections(theirs or "")] + [k for k, _ in hosttext.sections(ours or "")]
+    keys = list(dict.fromkeys(order + list(b)))
+    out, lost = [], []
+    for k in keys:
+        bv, ov, tv = b.get(k), o.get(k), t.get(k)
+        if ov == tv:
+            pick = ov
+        elif ov == bv:
+            pick = tv
+        elif tv == bv:
+            pick = ov
+        else:
+            pick = ov
+            if tv is not None:
+                lost.append((k or "(file head)", tv))
+        if pick is not None:
+            out.append(pick if pick.endswith("\n") or not pick else pick + "\n")
+    return "".join(out), lost
 
 
 def _resolve_shared(rel: str) -> str:
-    """Both sides changed a shared cred: the later `updated` stays (a tie — the server's version), the other version
-    is kept in ~/.local/state/qc/shared-lost/<time>/ and noted in sync.log. During a rebase stage 2 is the server's
-    version, stage 3 is ours. → a short description for the message."""
-    remote = git("show", f":2:{rel}", check=False)
-    mine = git("show", f":3:{rel}", check=False)
-    sides = {"server": remote.stdout if remote.returncode == 0 else None,
-             "yours": mine.stdout if mine.returncode == 0 else None}
-    present = {k: v for k, v in sides.items() if v is not None}
-    if len(present) == 1:  # one side deleted it: keep the one that still has it
-        win, text = next(iter(present.items()))
-        lost = None
-        why = "the other side deleted it"
-    else:
-        ru, mu = _updated_of(sides["server"]), _updated_of(sides["yours"])
-        from qc import creds
+    """Both sides changed a servers' file (ssh/*.toml) or something in users/system/: settled by qc. A servers' file is
+    merged by [hosts.<name>] tables (see _merge_sections); other files — ours (the local one). What is lost goes to
+    ~/.local/state/qc/shared-lost/<time>/ and is noted in sync.log. During a rebase stage 1 is the common ancestor,
+    stage 2 is the server's version, stage 3 is ours."""
+    import tomllib
 
-        if mu is not None and (ru is None or creds.aware(mu) > creds.aware(ru)):
-            win, lost = "yours", "server"
-        else:
-            win, lost = "server", "yours"
-        text = sides[win]
-        why = f"server updated {creds.fmt_ts(ru) or '?'}, yours {creds.fmt_ts(mu) or '?'}"
-    (paths.data_dir() / rel).write_text(text)
+    def stage(n: int) -> str | None:
+        r = git("show", f":{n}:{rel}", check=False)
+        return r.stdout if r.returncode == 0 else None
+
+    base, theirs, ours = stage(1), stage(2), stage(3)
+    lost: list[tuple[str, str]] = []
+    if ours is None or theirs is None:  # one side deleted it: the one that still has it stays
+        text = ours if ours is not None else theirs
+        lost = []
+    elif rel.endswith(".toml") and rel.startswith("ssh/"):
+        text, lost = _merge_sections(base, ours, theirs)
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            text, lost = ours, [("(whole file)", theirs)]
+    else:
+        text, lost = ours, ([("(whole file)", theirs)] if theirs != ours else [])
+    path = paths.data_dir() / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
     git("add", "--", rel)
     where = ""
-    if lost and sides[lost] != text:
-        keep = paths.state_dir() / "shared-lost" / dt.datetime.now().strftime("%Y%m%d-%H%M%S") / f"{lost}-{rel}"
+    if lost:
+        keep = paths.state_dir() / "shared-lost" / dt.datetime.now().strftime("%Y%m%d-%H%M%S") / rel.replace("/", "_")
         keep.parent.mkdir(parents=True, exist_ok=True)
-        keep.write_text(sides[lost])
-        where = f" (the {lost} version is in {keep})"
-    _log(f"⚠ {rel}: conflict, kept the {win} version — {why}{where}")
-    return f"{rel.split('/')[-1].removesuffix('.toml')}: {win}"
+        keep.write_text("\n".join(f"# lost: {k}\n{v}" for k, v in lost))
+        where = f" (lost: {', '.join(k for k, _ in lost)}; saved in {keep})"
+    _log(f"⚠ {rel}: conflict settled, the local version wins where both changed{where}")
+    return f"{rel}" + (f" ({len(lost)} lost)" if lost else "")
 
 
 def _sync() -> dict:
@@ -453,7 +475,7 @@ def _sync() -> dict:
                 if r.returncode == 0:
                     break
                 files = git("diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
-                if not files or not all(_is_shared_cred(f) for f in files):
+                if not files or not all(_mergeable(f) for f in files):
                     git("rebase", "--abort", check=False)
                     raise SyncError("conflict in " + (", ".join(files) or "files") +
                                     " — resolve it by hand in ~/qc", files)
@@ -473,11 +495,10 @@ def _sync() -> dict:
     if pulled:
         parts.append(f"pulled {pulled}")
     if resolved:
-        parts.append(f"{len(resolved)} shared cred conflict(s) settled by `updated`: {', '.join(resolved)}")
+        parts.append(f"{len(resolved)} conflict(s) settled by servers' entries: {', '.join(resolved)}")
     if ahead:
         parts.append(f"pushed {ahead}")
-    if pulled:
-        _after_change()
+    _after_change()  # ciphers that came with the pull (or stayed locked before) — decrypt what the keys allow
     return {"ok": True, "message": ", ".join(parts) or "already up to date", "pulled": pulled, "pushed": ahead}
 
 

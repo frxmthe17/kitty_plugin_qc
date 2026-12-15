@@ -198,8 +198,10 @@ def setup(remote: str | None) -> list[str]:
         out.append(f"data: created {paths.data_dir()} (set the git URL later in the 'Settings' menu)")
     else:
         out.append(f"data: {paths.data_dir()} already exists")
-    from qc import config
+    from qc import config, gitfilter
 
+    done = gitfilter.install(paths.data_dir())
+    out.append("git filter: passwords are plain text here and encrypted in git" + (f" (set up: {', '.join(done)})" if done else ""))
     sshgen.write(config.load())
     sshgen.install_include()
     out.append(f"ssh: Include in {sshgen.user_ssh_config()}, so `ssh <name>` works without the menu too")

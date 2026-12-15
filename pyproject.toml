@@ -12,6 +12,7 @@ dependencies = ["textual>=1.0", "pyrage>=1.2"]
 [project.scripts]
 qc = "qc.cli:main"
 qc-askpass = "qc.askpass:main"
+qc-git-filter = "qc.gitfilter:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

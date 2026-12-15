@@ -4,14 +4,15 @@ Layout (see account.py — every person has an own account, key and master passw
   recipient.txt   public age key ("age1…"); passwords can be ADDED without the master password
   identity.age    the private age key, itself encrypted with the account's master password (scrypt)
 
-The passwords themselves live inside the creds (creds.py, one file per cred, encrypted to the public key).
+The passwords themselves live in the servers' files (ssh/*.toml, users/<login>/hosts.toml): plain text on disk,
+encrypted to the public key by the git filter (gitfilter.py) on the way to git.
 
-The system account `shared` (shared/secure/) holds the team's key: recipient.txt (public) and one copy of the
+The system account (users/system/secure/) holds the team's key: recipient.txt (public) and one copy of the
 private key per member, identity.<login>.age, encrypted to that member's public key. A member who unlocked
-his own account reads the shared creds too; adding a member is one more copy.
+his own account reads the team's passwords too; adding a member is one more copy.
 
-Reading a password needs the private key, which needs the master password. The daemon keeps the unlocked keys
-in memory for a while (settings vault.timeout_hours), so ssh, tunnels and the menu do not ask every time.
+Decrypting (what git brought in as ciphers) needs the private key, which needs the master password. The daemon keeps
+the unlocked keys in memory for a while (settings vault.timeout_hours); the git filter asks it to decrypt.
 """
 from __future__ import annotations
 
@@ -121,35 +122,35 @@ def change_master(old: str, new: str) -> None:
     _write(secure_dir() / IDENTITY, _pyrage().passphrase.encrypt(str(ident).encode(), new))
 
 
-# ---------- the shared system account ----------
+# ---------- the system account (the team's key) ----------
 
-SHARED = "shared"
+SYSTEM = "system"
 
 
 @dataclass
 class Keys:
-    """The unlocked keys: the account's own and (if the account has a copy) the team's `shared`."""
+    """The unlocked keys: the account's own and (if the account has a copy) the team's `system` key."""
     mine: object
-    shared: object | None = None
+    system: object | None = None
 
     def for_scope(self, scope: str):
-        return self.shared if scope == SHARED else self.mine
+        return self.system if scope == SYSTEM else self.mine
 
 
-def shared_secure() -> Path:
-    return paths.data_dir() / SHARED / "secure"
+def system_secure() -> Path:
+    return paths.data_dir() / "users" / SYSTEM / "secure"
 
 
-def shared_initialized() -> bool:
-    return (shared_secure() / RECIPIENT).is_file()
+def system_initialized() -> bool:
+    return (system_secure() / RECIPIENT).is_file()
 
 
-def shared_recipient():
+def system_recipient():
     pyrage = _pyrage()
     try:
-        return pyrage.x25519.Recipient.from_str((shared_secure() / RECIPIENT).read_text().strip())
+        return pyrage.x25519.Recipient.from_str((system_secure() / RECIPIENT).read_text().strip())
     except (OSError, pyrage.RecipientError):
-        raise VaultError("shared creds are not set up — qc shared init") from None
+        raise VaultError("the team's key is not set up — qc system init") from None
 
 
 def member_recipient(login: str):
@@ -163,83 +164,87 @@ def member_recipient(login: str):
                          "sync first, or the account does not exist") from None
 
 
-def shared_copy(login: str) -> Path:
-    return shared_secure() / f"identity.{login}.age"
+def account_recipient(scope: str):
+    """The public key passwords of a scope are encrypted to: SYSTEM, or an account's login."""
+    return system_recipient() if scope == SYSTEM else member_recipient(scope)
 
 
-def shared_members() -> list[str]:
-    d = shared_secure()
+def system_copy(login: str) -> Path:
+    return system_secure() / f"identity.{login}.age"
+
+
+def system_members() -> list[str]:
+    d = system_secure()
     if not d.is_dir():
         return []
     return sorted(p.name[len("identity."):-len(".age")] for p in d.glob("identity.*.age"))
 
 
-def shared_access(login: str | None = None) -> bool:
-    """The account has a copy of the shared key (it can read the shared creds once unlocked)."""
+def system_access(login: str | None = None) -> bool:
+    """The account has a copy of the system key (it can read the team's passwords once unlocked)."""
     from qc import account
 
     login = login or account.current()
-    return bool(login) and shared_copy(login).is_file()
+    return bool(login) and system_copy(login).is_file()
 
 
-def shared_unlock(identity, login: str | None = None):
-    """The shared private key from the copy encrypted to this account; None — there is no copy."""
+def system_unlock(identity, login: str | None = None):
+    """The system private key from the copy encrypted to this account; None — there is no copy."""
     from qc import account
 
     pyrage = _pyrage()
     login = login or account.current()
     try:
-        blob = shared_copy(login).read_bytes()
+        blob = system_copy(login).read_bytes()
     except OSError:
         return None
     try:
         return pyrage.x25519.Identity.from_str(pyrage.decrypt(blob, [identity]).decode())
     except pyrage.DecryptError:
-        raise VaultError("the copy of the shared key is encrypted to another key (the account was re-created?) "
-                         "— ask a member to run qc shared add " + str(login)) from None
+        raise VaultError("the copy of the system key is encrypted to another key (the account was re-created?) "
+                         "— ask a member to run qc system add " + str(login)) from None
 
 
-def _shared_files() -> None:
-    d = shared_secure()
+def _system_files() -> None:
+    d = system_secure()
     d.mkdir(parents=True, exist_ok=True)
     ga = d / ".gitattributes"
     if not ga.exists():
         ga.write_text(GITATTRIBUTES)
 
 
-def shared_init() -> None:
-    """Create the key of the shared account and a copy for the current account. Needs no master password."""
+def system_init() -> None:
+    """Create the system key and a copy for the current account. Needs no master password."""
     from qc import account
 
     if not initialized():
         raise VaultError("not logged in — qc login <login>")
-    if shared_initialized():
-        raise VaultError("shared creds are already set up — qc shared add <login> adds a member")
+    if system_initialized():
+        raise VaultError("the team's key is already set up — qc system add <login> adds a member")
     pyrage = _pyrage()
     ident = pyrage.x25519.Identity.generate()
-    _shared_files()
-    me = account.current()
-    _write(shared_copy(me), pyrage.encrypt(str(ident).encode(), [_recipient()]))
-    (shared_secure() / RECIPIENT).write_text(str(ident.to_public()) + "\n")
+    _system_files()
+    _write(system_copy(account.current()), pyrage.encrypt(str(ident).encode(), [_recipient()]))
+    (system_secure() / RECIPIENT).write_text(str(ident.to_public()) + "\n")
 
 
-def shared_add(login: str, shared_identity) -> None:
-    """A copy of the shared key for another member (needs his public key and the shared key from an unlocked account)."""
-    _write(shared_copy(login), _pyrage().encrypt(str(shared_identity).encode(), [member_recipient(login)]))
+def system_add(login: str, system_identity) -> None:
+    """A copy of the system key for another member (needs his public key and the system key from an unlocked account)."""
+    _write(system_copy(login), _pyrage().encrypt(str(system_identity).encode(), [member_recipient(login)]))
 
 
-def shared_remove(login: str) -> None:
+def system_remove(login: str) -> None:
     try:
-        shared_copy(login).unlink()
+        system_copy(login).unlink()
     except FileNotFoundError:
-        raise VaultError(f"'{login}' has no copy of the shared key") from None
+        raise VaultError(f"'{login}' has no copy of the system key") from None
 
 
 def unlock_keys(master: str) -> Keys:
-    """Master password → the account's key and, if there is a copy, the shared key."""
+    """Master password → the account's key and, if there is a copy, the system key."""
     mine = unlock(master)
     try:
-        return Keys(mine, shared_unlock(mine))
+        return Keys(mine, system_unlock(mine))
     except VaultError:
         return Keys(mine, None)  # a stale copy must not block the account itself
 
