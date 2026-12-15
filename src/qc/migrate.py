@@ -56,13 +56,16 @@ def plan(old: dict[str, dict[str, str]], addr: dict[str, str]) -> tuple[list[Pla
             notes.append(f"server '{server}' (in the old hosts.toml) is not in ssh/ — skipped")
             continue
         user, pw, sp, ident = f.get("user", ""), f.get("password"), f.get("sudo_password"), f.get("identity", "")
+        # a cred without a password is per address (the same login on two machines is two creds: a password set
+        # for one must not apply to the other); one password entry is one password, so it may span addresses
+        here = addr[server]
         if sp and sp == pw:
-            groups.setdefault((user, pw, "both", ident), []).append(server)
+            groups.setdefault((user, pw, "both", ident, ""), []).append(server)
             continue
         if user or pw or ident:
-            groups.setdefault((user, pw, "login", ident), []).append(server)
+            groups.setdefault((user, pw, "login", ident, "" if pw else here), []).append(server)
         if sp:
-            groups.setdefault((user, sp, "sudo", ""), []).append(server)
+            groups.setdefault((user, sp, "sudo", "", ""), []).append(server)
 
     # an address that serves several logins (or sudo passwords): those creds are narrowed to their servers
     narrow: set[tuple] = set()
@@ -79,7 +82,7 @@ def plan(old: dict[str, dict[str, str]], addr: dict[str, str]) -> tuple[list[Pla
     out: list[Planned] = []
     taken: set[str] = set()
     for key in sorted(groups, key=lambda k: (k[1] or groups[k][0], k[2], k[0], k[3])):
-        user, entry, use, ident = key
+        user, entry, use, ident, _ = key
         servers = groups[key]
         base = entry or servers[0]
         cands = [base] + ([f"{base}-sudo"] if use == "sudo" else []) + [f"{base}-{n}" for n in range(2, 99)]
