@@ -33,21 +33,35 @@ def render(data: Data) -> str:
         if h.description:
             lines.append(f"# {h.description}")
         lines.append(f"Host {h.name}")
-        lines.append(f"    HostName {_q(h.host)}")
-        if h.user:
-            lines.append(f"    User {_q(h.user)}")
-        if h.port:
-            lines.append(f"    Port {h.port}")
-        if h.jump:
-            lines.append(f"    ProxyJump {h.jump}")
-        if h.identity:
-            lines.append(f"    IdentityFile {_q(h.identity)}")
-        if h.name in kept and "controlpath" not in {k.lower() for k in h.options}:
-            lines.append(f"    ControlPath {_q(str(paths.control_path(h.name)))}")
-        for k, v in h.options.items():
-            lines.append(f"    {k} {_q(v)}")
+        hop = data.hosts.get(h.hop) if h.hop and not h.jump else None
+        lines += _conn(hop or h, kept)
+        if hop:
+            # ssh to the hop server and run ssh there: its sshd does not forward ports, so ProxyJump cannot work
+            target = f"{h.user}@{h.host}" if h.user else h.host
+            port = f" -p {h.port}" if h.port and h.port != 22 else ""
+            remote = f"ssh -t{port} '{target}'".replace("%", "%%")  # ssh_config expands %-tokens here
+            lines.append("    RequestTTY yes")
+            lines.append(f"    RemoteCommand {remote}")  # as is: ssh takes the rest of the line, quotes included
         lines.append("")
     return "\n".join(lines)
+
+
+def _conn(h, kept: set) -> list[str]:
+    """How to reach the server h itself: address, login, port, jump, key, master socket, options."""
+    lines = [f"    HostName {_q(h.host)}"]
+    if h.user:
+        lines.append(f"    User {_q(h.user)}")
+    if h.port:
+        lines.append(f"    Port {h.port}")
+    if h.jump:
+        lines.append(f"    ProxyJump {h.jump}")
+    if h.identity:
+        lines.append(f"    IdentityFile {_q(h.identity)}")
+    if h.name in kept and "controlpath" not in {k.lower() for k in h.options}:
+        lines.append(f"    ControlPath {_q(str(paths.control_path(h.name)))}")
+    for k, v in h.options.items():
+        lines.append(f"    {k} {_q(v)}")
+    return lines
 
 
 def write(data: Data) -> Path:

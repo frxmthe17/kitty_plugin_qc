@@ -29,6 +29,10 @@ def do_ssh(name: str, extra: list[str]) -> None:
         near = [h for h in data.hosts if name.lower() in h.lower()]
         die(f"no server '{name}'" + (f"; similar: {', '.join(near)}" if near else ""))
     sshgen.write(data)
+    who = account.current()
+    print(f"qc: {name} — " + " → ".join(config.route(data, name))
+          + (f"  (logins of account {who})" if who else "  (not logged in to an account: ssh's default login)"),
+          file=sys.stderr)
     env = ssh_env(data, name)
     os.execvpe(paths.ssh_bin(), [paths.ssh_bin(), *sshgen.config_args(), name, *extra], env or os.environ)
 
@@ -482,10 +486,11 @@ def do_edit(what: str | None) -> None:
     data = config.load()
     try:
         if what:
-            _, files, line = edit.find_any(data, what)
+            tab, files, line = edit.find_any(data, what)
+            files, extra = edit.with_account(data, tab, what, files)
         else:
-            files, line = [paths.data_dir()], None
-        cmd = edit.editor_cmd(files, line)
+            files, line, extra = [paths.data_dir()], None, None
+        cmd = edit.editor_cmd(files, line, extra)
     except edit.EditError as e:
         die(str(e))
     while True:

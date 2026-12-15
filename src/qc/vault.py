@@ -212,11 +212,11 @@ def match_host(data, prompt: str, chain: list[str], any_host: bool = False) -> s
 
 
 def host_chain(data, name: str) -> list[str]:
-    """The server and its jump hosts: ['db', 'bastion']."""
+    """The server and its jump hosts (or hop): ['db', 'bastion']."""
     out: list[str] = []
     while name and name in data.hosts and name not in out:
         out.append(name)
-        name = data.hosts[name].jump
+        name = data.hosts[name].prev
     return out
 
 

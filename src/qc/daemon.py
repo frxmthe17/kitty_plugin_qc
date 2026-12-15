@@ -66,7 +66,7 @@ def host_chain_key(data: config.Data, name: str) -> tuple:
     while name and name in data.hosts and name not in seen:
         seen.add(name)
         out.append(repr(data.hosts[name]))
-        name = data.hosts[name].jump
+        name = data.hosts[name].prev
     return tuple(out)
 
 

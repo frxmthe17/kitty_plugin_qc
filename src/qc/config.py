@@ -21,6 +21,9 @@ class Host:
     user: str | None = None
     port: int | None = None
     jump: str | None = None
+    # hop: log in to that server and run ssh to this one there — for a bastion that does not allow port forwarding,
+    # where ProxyJump (jump) cannot work. An interactive login only: no tunnels, scp or jumps through such a server.
+    hop: str | None = None
     identity: str | None = None
     password: str | None = None  # entry name in the password vault, not the password itself
     sudo_password: str | None = None  # vault entry that `qc deploy` types at a sudo prompt on this server
@@ -33,6 +36,38 @@ class Host:
     def address(self) -> str:
         s = f"{self.user}@{self.host}" if self.user else self.host
         return f"{s}:{self.port}" if self.port and self.port != 22 else s
+
+    @property
+    def place(self) -> str:
+        """Address without the login: host[:port]."""
+        return f"{self.host}:{self.port}" if self.port and self.port != 22 else self.host
+
+    @property
+    def prev(self) -> str | None:
+        """The server on the way to this one: its jump host or its hop."""
+        return self.jump or self.hop
+
+
+def login_of(data: "Data", h: Host) -> str:
+    """Who qc logs in as on the server: the account's login, otherwise what ssh would take by default."""
+    if h.user:
+        return h.user
+    if h.hop and h.hop in data.hosts:
+        return login_of(data, data.hosts[h.hop])  # `ssh host` on the bastion: the bastion's login
+    import getpass
+    return getpass.getuser()
+
+
+def route(data: "Data", name: str) -> list[str]:
+    """The logins on the way to the server, first hop first: ['me@10.0.0.1', 'pam@10.0.0.5 (hop)']."""
+    out: list[str] = []
+    seen: set[str] = set()
+    while name and name in data.hosts and name not in seen:
+        seen.add(name)
+        h = data.hosts[name]
+        out.append(f"{login_of(data, h)}@{h.place}" + (" (hop)" if h.hop and not h.jump else ""))
+        name = h.prev
+    return out[::-1]
 
 
 @dataclass
@@ -207,7 +242,7 @@ def load(base: Path | None = None) -> Data:
             try:
                 obj = Host(
                     name=name, host=str(h["host"]),
-                    port=int(h["port"]) if h.get("port") else None, jump=h.get("jump"),
+                    port=int(h["port"]) if h.get("port") else None, jump=h.get("jump"), hop=h.get("hop"),
                     options={str(k): str(v) for k, v in (h.get("options") or {}).items()},
                     description=h.get("description", ""), group=group, file=rel,
                 )
@@ -359,14 +394,30 @@ def check(data: Data) -> list[Issue]:
     for h in data.hosts.values():
         if h.jump and h.jump not in data.hosts:
             issues.append(Issue("error", f"server '{h.name}': jump '{h.jump}': no such server"))
+        if h.hop:
+            if h.jump:
+                issues.append(Issue("error", f"server '{h.name}': jump and hop together — keep one of them"))
+            elif h.hop not in data.hosts:
+                issues.append(Issue("error", f"server '{h.name}': hop '{h.hop}': no such server"))
+            elif data.hosts[h.hop].hop:
+                issues.append(Issue("error", f"server '{h.name}': hop '{h.hop}' itself has a hop — not supported"))
+    hopped = {h.name for h in data.hosts.values() if h.hop}
+    for h in data.hosts.values():
+        if h.jump in hopped:
+            issues.append(Issue("error", f"server '{h.name}': jump '{h.jump}' is reached by hop — "
+                                         "it cannot be a jump host"))
+    for t in data.tunnels.values():
+        if t.via in hopped:
+            issues.append(Issue("error", f"tunnel '{t.name}': via '{t.via}' is reached by hop — "
+                                         "no tunnels through such a server"))
     for h in data.hosts.values():
         seen, cur = {h.name}, h
-        while cur.jump and cur.jump in data.hosts:
-            if cur.jump in seen:
+        while cur.prev and cur.prev in data.hosts:
+            if cur.prev in seen:
                 issues.append(Issue("error", f"server '{h.name}': jump host loop ({' → '.join(seen)})"))
                 break
-            seen.add(cur.jump)
-            cur = data.hosts[cur.jump]
+            seen.add(cur.prev)
+            cur = data.hosts[cur.prev]
 
     from qc import vault
 

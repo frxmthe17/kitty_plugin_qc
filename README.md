@@ -9,6 +9,10 @@ otherwise it opens below the prompt). `qc config menu.window popup|inline|full`,
 Connections, tunnels and commands look like folders and files: Enter / → — open a folder, ← / Backspace — back,
 search looks in the current folder and below.
 - `Ctrl+E` — edit in vim (an entry — cursor on its line; a folder — its files), `Ctrl+N` — new entry in the folder.
+- Connections show who you log in as: Login — your account's login on the server (dim — none in your account,
+  ssh takes your local user name), Via — the jump host or hop with its login (`me@bastion (hop)`). `Ctrl+E` on a
+  server opens your `users/<login>/hosts.toml` as a second vim tab, at that server. `qc ssh` prints the chain of
+  logins before connecting.
   After you exit, the file is checked: on an error it offers to reopen the file at that line; if all is well —
   a commit in `~/qc`. Editor: `qc config edit.editor <command>`, otherwise `$VISUAL`/`$EDITOR`/vim.
 - Commands: one file = one command — `commands/<folder>/<name>.toml` (`title`, `run`, `tags`, `description`).
@@ -16,6 +20,10 @@ search looks in the current folder and below.
 - Tunnels: `Ctrl+U` — start, `Ctrl+D` — stop (the tunnel under the cursor or the whole folder), Enter — toggle.
   A tunnel with only `via` (no `local`/`remote`) keeps that server's connection open in the background:
   `ssh`, `scp` and jumps through it reuse it (an ssh master socket), so there is no new login or password prompt.
+- A bastion that forbids port forwarding breaks `jump` (ProxyJump). Give the server `hop = "<bastion>"` instead:
+  qc logs in to the bastion and runs `ssh -t <login>@<host>` there (login and port of the server, from your account).
+  It is an interactive login only — no tunnels, `scp` or jumps through such a server; the password of the second
+  hop is typed by hand.
 
 ## Deploy
 The Deploy tab runs scripts you used to type by hand: `deploy/<folder>/<name>.toml`, one file = one deploy.

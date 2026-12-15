@@ -17,6 +17,7 @@ SECTIONS = {
 host = ""                 # address (shared: everybody gets the server)
 user = ""                 # YOUR login: on save qc moves it to your account (users/<login>/hosts.toml)
 # jump = ""               # jump host (= ssh -J)
+# hop = ""                # or: log in to that server and run ssh there (its sshd forbids forwarding, -J fails)
 # port = 22
 # password = ""           # YOUR vault entry name (not the password itself) — also moved to your account
 description = ""
@@ -75,13 +76,15 @@ def is_vim(cmd: list[str]) -> bool:
     return Path(cmd[0]).name in ("vim", "nvim", "vi", "gvim", "vimx")
 
 
-def editor_cmd(files: list[Path], line: int | None = None) -> list[str]:
+def editor_cmd(files: list[Path], line: int | None = None, line2: int | None = None) -> list[str]:
+    """line — in the first file; line2 — in the second (vim tabs only)."""
     cmd = editor()
     if not shutil.which(cmd[0]):
         raise EditError(f"editor '{cmd[0]}' not found: install vim or set qc config edit.editor <command>")
     args = [str(f) for f in files]
     if len(files) > 1 and is_vim(cmd):
-        return [*cmd, "-p", *args]  # several files open as tabs
+        go = f"tabnext 2 | {line2 or 1} | tabfirst" + (f" | {line}" if line else "")
+        return [*cmd, "-p", "-c", go, *args]  # several files open as tabs
     return [*cmd, *([f"+{line}"] if line else []), *args]
 
 
@@ -113,6 +116,20 @@ def locate(data: config.Data, tab: str, name: str) -> tuple[Path, int | None]:
     if tab in ONE_PER_FILE:
         return path, None
     return path, entry_line(path, SECTIONS[tab][1], name)
+
+
+def with_account(data: config.Data, tab: str, name: str, files: list[Path]) -> tuple[list[Path], int | None]:
+    """A server's login and password references are in the account, not in the shared file:
+    open users/<login>/hosts.toml next to it (a second vim tab) at that server. → (files, line in the 2nd file)."""
+    if tab != "ssh" or name not in data.hosts or not account.current():
+        return files, None
+    mine = account.hosts_file()
+    if not mine.is_file():
+        account.write_creds({})  # an empty file with the header: there is somewhere to write user = "…"
+    line = entry_line(mine, "hosts", name)
+    if line is None:  # not in the account yet: the end of the file, where `[hosts.<name>]` + user = "…" go
+        line = max(1, len(mine.read_text().splitlines()))
+    return [*files, mine], line
 
 
 def dir_files(data: config.Data, tab: str, d: str) -> list[Path]:

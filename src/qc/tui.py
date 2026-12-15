@@ -187,6 +187,7 @@ class QcApp(App[tuple | None]):
         self.vault_info: dict = {}  # from the daemon: initialized, unlocked, lock_at
         self.prompted: set[tuple] = set()  # (tunnel, ask time) — password questions already shown
         self.saving: set[str] = set()  # tunnels whose "save the password?" questions are on screen
+        self.edit_line2: int | None = None  # Ctrl+E on a server: the line in the account's hosts.toml (2nd tab)
 
     # ---------- layout ----------
 
@@ -204,7 +205,7 @@ class QcApp(App[tuple | None]):
 
     def on_mount(self) -> None:
         cols = {
-            "ssh": ["Name", "Address", "Via", "Description"],
+            "ssh": ["Name", "Login", "Address", "Via", "Description"],
             "tun": ["", "Name", "Port", "Target", "State"],
             "cmd": ["Name", "Command", "Description", "Tags"],
             "dep": ["Name", "Title", "Steps", "Where"],
@@ -310,19 +311,39 @@ class QcApp(App[tuple | None]):
 
     def render_ssh(self) -> None:
         hosts = list(self.data.hosts.values())
-        dirs, here = self.listing("ssh", hosts, lambda h: (h.name, h.address, h.jump, h.description))
-        rows = self.up_row("ssh", 4)
+        dirs, here = self.listing("ssh", hosts, lambda h: (h.name, config.login_of(self.data, h), h.place,
+                                                            self.via_text(h), h.description))
+        rows = self.up_row("ssh", 5)
         for d in dirs:
             n = len(self.in_dir("ssh", hosts, d))
-            rows.append((f"d:{d}", (dir_label(d), "", "", Text(f"servers: {n}", style="dim"))))
+            rows.append((f"d:{d}", (dir_label(d), "", "", "", Text(f"servers: {n}", style="dim"))))
         for h in here:
-            rows.append((h.name, (Text(self.rel_name("ssh", h), style="bold"), h.address, h.jump or "",
-                                  h.description)))
+            rows.append((h.name, (Text(self.rel_name("ssh", h), style="bold"), self.login_cell(h), h.place,
+                                  self.via_text(h), h.description)))
         if not hosts:
             rows = [("-", (Text("no servers yet — add a file to ~/qc/ssh/ (see the example in ~/qc/README.md)",
-                                style="dim"), "", "", ""))]
+                                style="dim"), "", "", "", ""))]
         self.set_path("ssh")
         self.fill("ssh", rows)
+
+    def login_cell(self, h: config.Host) -> Text:
+        """The login on the server: from the account (cyan) or ssh's default when the account has none (dim)."""
+        login = config.login_of(self.data, h)
+        if h.user:
+            return Text(login, style="bold cyan")
+        why = f"as on {h.hop}" if h.hop and h.hop in self.data.hosts else "local user — not in your account"
+        return Text(f"{login} ({why})", style="dim")
+
+    def at(self, name: str) -> str:
+        """'me@bastion': a server name with the login qc uses there."""
+        h = self.data.hosts.get(name)
+        return f"{config.login_of(self.data, h)}@{name}" if h else name
+
+    def via_text(self, h: config.Host) -> str:
+        """The jump host or hop with the login used there: 'me@bastion (hop)'."""
+        if not h.prev:
+            return ""
+        return self.at(h.prev) + (" (hop)" if h.hop and not h.jump else "")
 
     def render_tun(self) -> None:
         rows = []
@@ -360,8 +381,8 @@ class QcApp(App[tuple | None]):
             else:
                 state = "stopped" + (" (autostart)" if t["autostart"] else "")
             rows.append((t["name"], (Text(icon, style=color), Text(self.rel_name("tun", x), style="bold"),
-                                     *((Text("—", style="dim"), f"{t['via']} (kept open)") if not t["local"] else
-                                       (ports.short(t.get("bind"), t["local"]), f"{t['via']} → {t['remote']}")),
+                                     *((Text("—", style="dim"), f"{self.at(t['via'])} (kept open)") if not t["local"] else
+                                       (ports.short(t.get("bind"), t["local"]), f"{self.at(t['via'])} → {t['remote']}")),
                                      Text(state, style=color))))
         self.set_path("tun")
         self.fill("tun", rows)
@@ -888,7 +909,7 @@ class QcApp(App[tuple | None]):
 
         known = account.logins()
         self.push_screen(AskScreen("Your qc login" + (f" (existing: {', '.join(known)})" if known else ""),
-                                   value=account.current() or "", placeholder="e.g. aidos"), got_login)
+                                   value=account.current() or "", placeholder="e.g. alice"), got_login)
 
     @work(thread=True, group="vault")
     def account_login(self, name: str, master: str, then=None) -> None:
@@ -1105,7 +1126,8 @@ class QcApp(App[tuple | None]):
         d = self.data.deploys.get(key) if tab == "dep" else None
         if d and d.template_file:
             return [path, paths.data_dir() / d.template_file], line, key  # the deploy and its template as vim tabs
-        return [path], line, key
+        files, self.edit_line2 = edit.with_account(self.data, tab, key, [path])
+        return files, line, key  # a server: the shared file and the account's logins as vim tabs
 
     def action_edit(self) -> None:
         tab = self.tab
@@ -1123,7 +1145,8 @@ class QcApp(App[tuple | None]):
             self.action_new()
             return
         files, line, what = target
-        self.open_editor(files, line, what)
+        line2, self.edit_line2 = self.edit_line2, None
+        self.open_editor(files, line, what, line2=line2)
 
     def action_new(self) -> None:
         tab = self.tab
@@ -1169,9 +1192,10 @@ class QcApp(App[tuple | None]):
             return
         self.open_editor([draft.path], draft.line, draft.name, draft=draft)
 
-    def open_editor(self, files: list, line: int | None, what: str, draft=None, commit: bool = True) -> None:
+    def open_editor(self, files: list, line: int | None, what: str, draft=None, commit: bool = True,
+                    line2: int | None = None) -> None:
         try:
-            cmd = edit.editor_cmd(files, line)
+            cmd = edit.editor_cmd(files, line, line2)
         except edit.EditError as e:
             if draft:
                 draft.rollback_if_untouched()

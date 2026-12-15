@@ -47,6 +47,8 @@ host = "10.0.0.1"
 [hosts.db]
 host = "192.168.1.10"
 jump = "bastion"          # = ssh -J
+# hop = "bastion"         # instead of jump, when the bastion forbids port forwarding: qc logs in to it and runs
+#                         # ssh to db there (an interactive login only: no tunnels or scp through db)
 # port = 2222
 # options = { Compression = "yes" }
 
