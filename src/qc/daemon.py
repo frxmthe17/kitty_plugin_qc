@@ -402,6 +402,7 @@ class Daemon:
 
     def relay(self) -> list[str]:
         """Files that came from git as ciphers are decrypted now (the keys are here). → the files."""
+        self.refresh_system()
         keys = self.keys
         try:
             return gitfilter.relay(paths.data_dir(), lambda cipher, scope: gitfilter.open_cipher(keys, cipher, scope))

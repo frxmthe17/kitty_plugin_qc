@@ -305,6 +305,10 @@ def _cleanup(mine_dir: Path, shared_dir: Path) -> None:
     if not gone:
         print("nothing to remove")
         return
+    try:
+        (paths.data_dir() / "shared").rmdir()  # if nothing else is left in it
+    except OSError:
+        pass
     for g in gone:
         print(f"removed {g}")
     try:
