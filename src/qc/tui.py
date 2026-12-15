@@ -1,4 +1,4 @@
-"""qc menu: Connections / Tunnels / Commands / Deploy / Creds / Settings + a sync status line.
+"""qc menu: Connections / Tunnels / Commands / Deploy / Passwords / Settings + a sync status line.
 
 Connections, tunnels and commands are shown as a file system: a group is a folder you can enter,
 and an entry is a file.
@@ -17,10 +17,10 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Input, Label, Static, TabbedContent, TabPane
 
-from qc import account, client, clipboard, config, creds, edit, install, paths, ports, settings, sync, vault
+from qc import account, client, clipboard, config, edit, gitfilter, install, paths, ports, settings, sync, vault
 
 TABS = ["ssh", "tun", "cmd", "dep", "pass", "set"]
-TREE_TABS = ("ssh", "tun", "cmd", "dep")  # folder-based tabs; creds and settings are flat lists
+TREE_TABS = ("ssh", "tun", "cmd", "dep")  # folder-based tabs; passwords and settings are flat lists
 UP = ".."
 TUN_ICONS = {"running": ("●", "green"), "starting": ("◐", "yellow"), "retry": ("↻", "yellow"),
              "error": ("✗", "red"), "stopped": ("○", "dim"), "password": ("?", "yellow")}
@@ -123,8 +123,9 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
-class CredScreen(ModalScreen[None]):
-    """A cred, read only: login, password (hidden), where, use, source. 1 / 2 / 3 copy the login / password / address."""
+class PassScreen(ModalScreen[None]):
+    """The login and password of a server, read only: login, password (hidden), address, source.
+    1 / 2 / 3 copy the login / password / address."""
 
     BINDINGS = [
         Binding("escape", "close", "close"),
@@ -137,106 +138,92 @@ class CredScreen(ModalScreen[None]):
         Binding("ctrl+p", "new_password", "new password"),
     ]
 
-    def __init__(self, ref: str) -> None:
+    def __init__(self, server: str) -> None:
         super().__init__()
-        self.ref = ref
-        self.shown: str | None = None  # the password while it is visible
+        self.server = server
+        self.shown = False  # the password is visible
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog", classes="wide"):
-            yield Label(self.ref, classes="title", id="cred-title")
+            yield Label(self.server, classes="title", id="cred-title")
             yield Static("", id="text")
             yield Label("", classes="hint", id="cred-hint")
 
     def on_mount(self) -> None:
         self.refresh_info()
 
-    def cred(self) -> creds.Cred | None:
-        return next((c for c in self.app.data.creds if c.ref == self.ref), None)
+    def host(self) -> config.Host | None:
+        return self.app.data.hosts.get(self.server)
 
     def refresh_info(self) -> None:
-        c = self.cred()
-        if c is None:
+        h = self.host()
+        if h is None:
             self.dismiss(None)
             return
         app = self.app
-        shared = {x.name: x for x in app.data.creds if x.scope == creds.SHARED}
-        state = app.cred_state.get(c.ref)
-        warns = creds.warnings(c, app.data.hosts, shared, state, c.ref in app.rejected)
-        if not c.cipher:
-            pw = Text("— none (only the login is saved)", style="dim")
-        elif self.shown is not None:
-            pw = Text(self.shown, style="bold")
+        warns = config.password_warnings(h, app.vault_info, self.server in app.rejected)
+        if h.password:
+            pw = Text(h.password, style="bold") if self.shown else Text("••••••••")
+        elif "password" in h.locked:
+            pw = Text("encrypted", style="yellow")
         else:
-            pw = Text("••••••••")
-        servers = creds.servers_for(c, app.data.hosts)
-        use = {"login": "login", "sudo": "sudo (typed at a sudo prompt by qc deploy)",
-               "both": "login and sudo"}.get(c.use, c.use)
-        source = creds.source_text(c)
-        if c.origin_parts:
-            source += f" — taken from {c.origin}"
-        rows = [("Login", Text(c.user or "—")), ("Password", pw),
-                ("Where", Text("\n".join(c.where) or "—")),
-                ("Servers", Text((", ".join(servers) if servers else "none fit") +
-                                 (f"  (only: {', '.join(c.servers)})" if c.servers else ""))),
-                ("Use", Text(use)), ("Source", Text(source)), ("Updated", Text(creds.show_ts(c.updated) or "—"))]
+            pw = Text("— none", style="dim")
+        sources = sorted(set(h.sources.values()))
+        rows = [("Login", Text(h.user or "—")), ("Password", pw),
+                ("Sudo", Text("yes (typed at a sudo prompt by qc deploy)" if h.sudo_password
+                              else "encrypted" if "sudo_password" in h.locked else "—")),
+                ("Address", Text(f"{h.host}:{h.port or 22}")),
+                ("Source", Text(", ".join(sources) if sources else "—"))]
         text = Text()
         for k, v in rows:
             text.append(f"{k:<9}", style="bold")
             text.append_text(v)
             text.append("\n")
         for w in warns:
-            text.append(f"⚠ {w}\n", style="red" if w in ("changed outside qc", "rejected by the server") else "yellow")
+            text.append(f"⚠ {w}\n", style="red" if "rejected" in w or "address changed" in w else "yellow")
         self.query_one("#text", Static).update(text)
-        self.query_one("#cred-title", Label).update(f"Cred {c.name}  ({creds.source_text(c)})")
+        self.query_one("#cred-title", Label).update(f"{h.name}  ({h.cred_source})")
         hint = "1 login · 2 password · 3 address · Ctrl+R show/hide · Ctrl+P new password"
-        if state == "changed":
-            hint += " · Ctrl+S confirm the change made outside qc"
+        if h.locked and app.vault_info.get("unlocked"):
+            hint += " · Ctrl+S confirm the new address"
         self.query_one("#cred-hint", Label).update(hint + " · Esc close")
 
     def action_close(self) -> None:
-        self.shown = None
+        self.shown = False
         self.dismiss(None)
 
     def action_reveal(self) -> None:
-        c = self.cred()
-        if not c or not c.cipher:
+        h = self.host()
+        if not h or not h.password:
             return
-        if self.shown is not None:
-            self.shown = None
-            self.refresh_info()
-            return
-
-        def got(secret: str) -> None:
-            self.shown = secret
-            self.refresh_info()
-
-        self.app.with_secret(self.ref, got)
+        self.shown = not self.shown
+        self.refresh_info()
 
     def action_copy_login(self) -> None:
-        if c := self.cred():
-            self.app.copy_plain(c.user, "login")
+        if h := self.host():
+            self.app.copy_plain(h.user or "", "login")
 
     def action_copy_address(self) -> None:
-        if (c := self.cred()) and c.where:
-            self.app.copy_plain(c.where[0], "address")
+        if h := self.host():
+            self.app.copy_plain(f"{h.host}:{h.port or 22}", "address")
 
     def action_copy_password(self) -> None:
-        c = self.cred()
-        if c and c.cipher:
-            self.app.with_secret(self.ref, self.app.copy_secret)
+        h = self.host()
+        if h and h.password:
+            self.app.copy_secret(h.password)
         else:
-            self.app.notify("this cred has no password", severity="warning")
+            self.app.notify("no password to copy (none saved, or still encrypted)", severity="warning")
 
     def action_confirm(self) -> None:
-        if self.app.cred_state.get(self.ref) != "changed":
+        h = self.host()
+        if not h or not h.locked or not self.app.vault_info.get("unlocked"):
             return
-        self.app.cred_call("reseal", self.ref, lambda r: (self.app.notify(
-            "confirmed: the password is encrypted to the current login and addresses", title="cred"),
-            self.app.load_data(), self.refresh_info()))
+        self.app.daemon_call("reseal", lambda r: (self.app.notify(
+            "confirmed: the password is stored for the new address", title="password"),
+            self.app.load_data(), self.refresh_info()), server=self.server)
 
     def action_new_password(self) -> None:
-        self.app.cred_new_password(self.ref, self.refresh_info)
+        self.app.pass_new_password(self.server, self.refresh_info)
 
 
 class QcApp(App[tuple | None]):
@@ -255,7 +242,7 @@ class QcApp(App[tuple | None]):
     #status.off { color: $text-muted; }
     Screen.popup { border: round $accent; border-title-color: $accent; }
     Screen:inline { height: 70vh; min-height: 18; border: round $accent; border-title-color: $accent; }
-    AskScreen, TextScreen, ConfirmScreen, CredScreen { align: center middle; }
+    AskScreen, TextScreen, ConfirmScreen, PassScreen { align: center middle; }
     #dialog { width: 80; height: auto; max-height: 90%; padding: 1 2; border: round $accent; background: $surface; }
     #dialog.wide { width: 90%; }
     #text { height: auto; max-height: 30; overflow-y: auto; }
@@ -277,12 +264,7 @@ class QcApp(App[tuple | None]):
         Binding("ctrl+d", "tunnels('down')", "stop", priority=True),
         Binding("ctrl+r", "restart", "tunnel: restart"),
         Binding("ctrl+l", "logs", "tunnel: log"),
-        Binding("ctrl+n", "pass_new", "new cred", priority=True),
-        Binding("ctrl+d", "pass_delete", "delete", priority=True),
-        Binding("ctrl+p", "pass_password", "new password", priority=True),
-        Binding("ctrl+k", "pass_take", "take shared", priority=True),
-        Binding("ctrl+o", "pass_out", "send to shared", priority=True),
-        Binding("ctrl+u", "pass_refresh", "refresh copy", priority=True),
+        Binding("ctrl+p", "pass_password", "set password", priority=True),
         Binding("ctrl+t", "pass_type", "type into window", priority=True),
         Binding("ctrl+l", "lock", "lock vault"),
         Binding("ctrl+s", "sync", "sync"),
@@ -306,10 +288,9 @@ class QcApp(App[tuple | None]):
         self.vault_info: dict = {}  # from the daemon: initialized, unlocked, lock_at
         self.prompted: set[tuple] = set()  # (tunnel, ask time) — password questions already shown
         self.saving: set[str] = set()  # tunnels whose "save the password?" questions are on screen
-        self.cred_state: dict[str, str] = {}  # from the daemon (unlocked only): verify() of every cred
-        self.rejected: dict[str, dict] = {}   # creds whose saved password ssh refused
+        self.rejected: dict[str, dict] = {}   # servers whose saved password ssh refused
         self.told_rejected: set[tuple] = set()
-        self.ssh_cursor: str | None = None    # the server under the cursor in Connections (for Ctrl+N in Creds)
+        self.ssh_cursor: str | None = None    # the server under the cursor in Connections 
         self.came_from, self.tab_now = "", "ssh"
 
     # ---------- layout ----------
@@ -318,7 +299,7 @@ class QcApp(App[tuple | None]):
         yield SearchInput(placeholder="search in folder…  (Enter — open, ← / Backspace — back, Tab — next tab, "
                                       "Esc — quit)", id="search")
         with TabbedContent(initial="ssh"):
-            for tab, title in zip(TABS, ["Connections", "Tunnels", "Commands", "Deploy", "Creds", "Settings"]):
+            for tab, title in zip(TABS, ["Connections", "Tunnels", "Commands", "Deploy", "Passwords", "Settings"]):
                 with TabPane(title, id=tab):
                     if tab in TREE_TABS or tab == "pass":
                         yield Static("/" if tab != "pass" else "", id=f"p-{tab}", classes="path")
@@ -332,7 +313,7 @@ class QcApp(App[tuple | None]):
             "tun": ["", "Name", "Port", "Target", "State"],
             "cmd": ["Name", "Command", "Description", "Tags"],
             "dep": ["Name", "Title", "Steps", "Where"],
-            "pass": ["Name", "Login", "Where", "Source", "Updated", "⚠"],
+            "pass": ["Server", "Login", "Source", "Password", "Sudo", "⚠"],
             "set": ["Setting", "Value"],
         }
         for tab, names in cols.items():
@@ -450,17 +431,15 @@ class QcApp(App[tuple | None]):
         self.fill("ssh", rows)
 
     def login_cell(self, h: config.Host) -> Text:
-        """The login on the server and where it comes from: 'me · mine' / 'me · shared' (the cred that fits),
-        or a dim hint when no cred fits."""
+        """The login on the server and where it comes from: 'me · mine' / 'me · system', or a dim hint."""
         login = config.login_of(self.data, h)
-        if h.cred_source:
-            scope = h.cred_source.split(":", 1)[0]
-            t = Text(login if h.user else f"{login} (local user)", style="bold cyan")
-            t.append(f" · {scope}", style="dim")
+        if h.user:
+            t = Text(login, style="bold cyan")
+            t.append(f" · {h.sources.get('user', h.cred_source)}", style="dim")
             return t
         if h.hop and h.hop in self.data.hosts:
             return Text(f"{login} (as on {h.hop})", style="dim")
-        return Text("no login — Ctrl+N in Creds", style="dim")
+        return Text(f"{login} (local user)", style="dim")
 
     def at(self, name: str) -> str:
         """'me@bastion': a server name with the login qc uses there."""
@@ -538,28 +517,28 @@ class QcApp(App[tuple | None]):
     def render_pass(self) -> None:
         label = self.query_one("#p-pass", Static)
         who = account.current()
-        shared = "no shared creds" if not vault.shared_initialized() else (
-            "shared: " + ("access" if vault.shared_access() else "no access — ask a member: qc shared add " + str(who)))
-        label.update(f"{who or 'not logged in'}: {self.vault_text()}    {shared}"
+        system = "no team's key" if not vault.system_initialized() else (
+            "team's key: " + ("access" if vault.system_access() else "no access — ask a member: qc system add " + str(who)))
+        label.update(f"{who or 'not logged in'}: {self.vault_text()}    {system}"
                      + ("    Ctrl+T — type into the window" if self.mode == "kitty" else ""))
         rows: list[tuple[str, tuple]] = []
         if not vault.initialized():
-            rows.append(("init", (Text("log in to your account — press Enter (your own creds live there)",
+            rows.append(("init", (Text("log in to your account — press Enter (your own passwords live there)",
                                        style="yellow"), "", "", "", "", "")))
-        by_shared = {c.name: c for c in self.data.creds if c.scope == creds.SHARED}
-        for c in sorted(self.data.creds, key=lambda c: (c.scope != creds.MINE, c.name)):
-            warns = creds.warnings(c, self.data.hosts, by_shared, self.cred_state.get(c.ref), c.ref in self.rejected)
-            where = creds.where_text(c, self.data.hosts)
-            source = creds.source_text(c)
-            if self.matches(c.name, c.user, " ".join(c.where), " ".join(c.servers), where, source, c.use,
-                            " ".join(warns), c.origin):
-                bad = c.ref in self.rejected or "changed outside qc" in warns
-                rows.append((c.ref, (Text(c.name, style="bold"), c.user or Text("—", style="dim"), where,
-                                     Text(source, style="" if c.scope == creds.MINE else "magenta"),
-                                     creds.show_ts(c.updated),
-                                     Text("⚠ " + ", ".join(warns), style="red" if bad else "yellow") if warns else "")))
-        if not self.data.creds and vault.initialized():
-            rows.append(("-", (Text("no creds yet — Ctrl+N to add one", style="dim"), "", "", "", "", "")))
+        for h in sorted(self.data.hosts.values(), key=lambda h: (h.group, h.name)):
+            warns = config.password_warnings(h, self.vault_info, h.name in self.rejected)
+            source = h.cred_source if (h.user or h.password or h.locked) else ""
+            if self.matches(h.name, h.user or "", source, " ".join(warns), h.host, h.group):
+                bad = h.name in self.rejected or any("address changed" in w for w in warns)
+                yes = lambda ok, locked: Text("✓", style="green") if ok else (  # noqa: E731
+                    Text("🔒", style="yellow") if locked else Text("—", style="dim"))
+                rows.append((h.name, (Text(h.name, style="bold"), h.user or Text("—", style="dim"),
+                                      Text(source, style="" if source != "mine" else "cyan"),
+                                      yes(h.password, "password" in h.locked),
+                                      yes(h.sudo_password, "sudo_password" in h.locked),
+                                      Text("⚠ " + "; ".join(warns), style="red" if bad else "yellow") if warns else "")))
+        if not self.data.hosts:
+            rows.append(("-", (Text("no servers yet", style="dim"), "", "", "", "", "")))
         self.fill("pass", rows)
 
     def render_set(self) -> None:
@@ -628,8 +607,6 @@ class QcApp(App[tuple | None]):
             return tab in TREE_TABS
         if action == "pass_type":
             return tab == "pass" and self.mode == "kitty"
-        if action in ("pass_take", "pass_out", "pass_refresh"):
-            return tab == "pass" and self.cred_for_action(action) is not None
         if action.startswith("pass_") or action == "lock":
             return tab == "pass"
         return True
@@ -645,14 +622,14 @@ class QcApp(App[tuple | None]):
             err = "" if resp.get("ok") else resp.get("error", "daemon error")
             tunnels = resp.get("tunnels", [])
             vinfo = resp.get("vault") or {}
-            cstate, rejected = resp.get("creds") or {}, resp.get("rejected") or {}
+            rejected = resp.get("rejected") or {}
         except client.DaemonDown as e:
             err, tunnels = str(e) if str(e).startswith("daemon") else "daemon qcd is not running — run qc setup", []
-            vinfo, cstate, rejected = {}, {}, {}
-        self.call_from_thread(self._set_tunnels, tunnels, err, vinfo, cstate, rejected)
+            vinfo, rejected = {}, {}
+        self.call_from_thread(self._set_tunnels, tunnels, err, vinfo, rejected)
 
     def _set_tunnels(self, tunnels: list[dict], err: str, vinfo: dict | None = None,
-                     cstate: dict | None = None, rejected: dict | None = None) -> None:
+                     rejected: dict | None = None) -> None:
         self.tunnels, self.daemon_error = tunnels, err
         self.render_tun()
         self.tunnel_questions()
@@ -661,15 +638,13 @@ class QcApp(App[tuple | None]):
             self.vault_info = vinfo
             redraw = True
             self.render_set()
-        if cstate is not None and cstate != self.cred_state:
-            self.cred_state, redraw = cstate, True
         if rejected is not None and rejected != self.rejected:
             self.rejected, redraw = rejected, True
             for ref, info in rejected.items():
                 if (ref, info["since"]) not in self.told_rejected:
                     self.told_rejected.add((ref, info["since"]))
                     self.notify(f"ssh refused the saved password of {ref} ({info.get('login', '')}) — "
-                                "Creds tab: Enter to type a new one", title="password rejected", severity="error",
+                                "Passwords tab: Enter to type a new one", title="password rejected", severity="error",
                                 timeout=10)
             self.refresh_sync_status()
         if redraw:
@@ -687,11 +662,11 @@ class QcApp(App[tuple | None]):
         w = self.query_one("#status", Static)
         w.set_classes(level)
         who = account.current()
-        head = f"👤 {who}" if who else "👤 not logged in (Creds tab → Enter)"
+        head = f"👤 {who}" if who else "👤 not logged in (Passwords tab → Enter)"
         if self.rejected:
             bad = ", ".join(sorted(self.rejected))
             w.set_classes("error")
-            head += f"  ·  ⚠ password rejected by ssh: {bad} (Creds tab, Enter)"
+            head += f"  ·  ⚠ password rejected by ssh: {bad} (Passwords tab, Enter)"
         w.update(f"{head}  ·  {text}" + ("    Ctrl+S — sync" if level != "off" else ""))
 
     @work(thread=True, group="fetch")
@@ -822,7 +797,7 @@ class QcApp(App[tuple | None]):
             if key == "init":
                 self.vault_init()
             else:
-                self.open_cred(key)
+                self.open_pass(key)
 
     def selected_tunnels(self) -> list[str]:
         """Tunnel under the cursor, or all tunnels of the folder under the cursor (including subfolders)."""
@@ -905,22 +880,18 @@ class QcApp(App[tuple | None]):
             return
         it = items[i]
         server = it["server"]
-        ref = it.get("cred")
-        if ref:
-            text = (f"It updates the cred {ref}, encrypted"
-                    + (" — a shared cred: the new password reaches everybody with the next sync." if ref.startswith("shared:")
-                       else "."))
-        else:
-            h = self.data.hosts.get(server)
-            text = (f"A new cred of yours is created for {creds.addr_of(h) if h else server} "
-                    f"(account {account.current() or 'log in first'}), encrypted.")
+        h = self.data.hosts.get(server)
+        scope = edit.default_scope(h) if h else "mine"
+        text = ("It goes to the team's file ssh/ — everybody gets the new password with the next sync "
+                "(encrypted in git)." if scope == "system" else
+                f"It goes to your own file users/{account.current() or '<login>'}/hosts.toml (encrypted in git).")
 
         def save_then_next() -> None:
             try:
-                msg = edit.remember_password(self.data, server, it["secret"], it["login"])
+                msg = edit.set_secret(self.data, server, "password", it["secret"], scope)
                 vault.commit("qc: password saved")
-                self.notify(msg, title="creds")
-            except (vault.VaultError, creds.CredError) as e:
+                self.notify(msg, title="passwords")
+            except (vault.VaultError, edit.EditError) as e:
                 self.notify(str(e), severity="error")
             self.load_data()
             self.ask_save(name, items, i + 1)
@@ -928,7 +899,7 @@ class QcApp(App[tuple | None]):
         def answered(yes: bool | None) -> None:
             if not yes:
                 self.ask_save(name, items, i + 1)
-            elif ref or vault.initialized():
+            elif scope == "system" or vault.initialized():
                 save_then_next()
             else:
                 self.vault_init(save_then_next)
@@ -1097,15 +1068,18 @@ class QcApp(App[tuple | None]):
     def after_account(self, name: str, master: str, msg: str, then) -> None:
         """(worker thread) the daemon drops the previous account's key and opens this one."""
         try:
-            account.absorb()
-            sync.commit_local(f"qc: account {name}")
-        except Exception:  # noqa: BLE001 — committed by the next sync
+            gitfilter.install(paths.data_dir())
+        except Exception:  # noqa: BLE001
             pass
         try:
             client.request("lock")
-            client.request("unlock", timeout=30, password=master)
+            client.request("unlock", timeout=30, password=master)  # the daemon decrypts the files that came from git
             client.request("reload", timeout=5)
         except client.DaemonDown:
+            pass
+        try:
+            sync.commit_local(f"qc: account {name}")
+        except Exception:  # noqa: BLE001 — committed by the next sync
             pass
         self.call_from_thread(self.notify, msg, title="account")
         self.call_from_thread(self.load_data)
@@ -1130,69 +1104,26 @@ class QcApp(App[tuple | None]):
         except vault.VaultError as e:
             self.call_from_thread(self.notify, str(e), severity="error")
 
-    def with_secret(self, ref: str, then) -> None:
-        """Get a cred's password (unlocking the vault first if needed) and call then(secret)."""
-        self.fetch_secret(ref, then, None)
-
     @work(thread=True, group="vault")
-    def fetch_secret(self, ref: str, then, master: str | None) -> None:
+    def daemon_call(self, cmd: str, then, master: str | None = None, **req) -> None:
+        """A request the daemon can answer only with the keys unlocked (reseal…). Locked — the master password is
+        asked first. then(response) when it worked."""
         try:
             if master is not None:
                 r = client.request("unlock", timeout=30, password=master)
                 if not r.get("ok"):
                     self.call_from_thread(self.notify, r.get("error", "error"), severity="error")
-                    self.call_from_thread(self.ask_master, lambda pw: self.fetch_secret(ref, then, pw))
+                    self.call_from_thread(self.ask_master, lambda pw: self.daemon_call(cmd, then, pw, **req))
                     return
-                self.poll_tunnels()
-            r = client.request("secret", name=ref)
-            if r.get("locked"):
-                self.call_from_thread(self.ask_master, lambda pw: self.fetch_secret(ref, then, pw))
-                return
-            if not r.get("ok"):
-                self.call_from_thread(self.notify, r.get("error", "error"), severity="error")
-                return
-            self.call_from_thread(then, r["secret"])
-        except client.DaemonDown:
-            # no daemon: decrypt right here (nothing stays unlocked afterwards)
-            if master is None:
-                self.call_from_thread(self.ask_master, lambda pw: self.fetch_local(ref, then, pw))
-            else:
-                self.fetch_local(ref, then, master)
-
-    @work(thread=True, group="vault")
-    def fetch_local(self, ref: str, then, master: str) -> None:
-        try:
-            secret = creds.password(ref, vault.unlock_keys(master))
-        except (vault.VaultError, creds.CredError) as e:
+            r = client.request(cmd, timeout=30, **req)
+        except client.DaemonDown as e:
             self.call_from_thread(self.notify, str(e), severity="error")
             return
-        self.call_from_thread(then, secret)
-
-    @work(thread=True, group="vault")
-    def cred_call(self, op: str, ref: str, then, master: str | None = None, on_error=None, **extra) -> None:
-        """A change of a cred that needs the keys (take / push / refresh / reseal) — done in the daemon.
-        Locked: the master password is asked first. then(response) when it worked."""
-        def fail(msg: str) -> None:
-            self.call_from_thread(self.notify, msg, severity="error")
-            if on_error:
-                self.call_from_thread(on_error)
-
-        try:
-            if master is not None:
-                r = client.request("unlock", timeout=30, password=master)
-                if not r.get("ok"):
-                    self.call_from_thread(self.notify, r.get("error", "error"), severity="error")
-                    self.call_from_thread(self.ask_master, lambda pw: self.cred_call(op, ref, then, pw, on_error, **extra))
-                    return
-            r = client.request("cred", timeout=30, op=op, ref=ref, **extra)
-        except client.DaemonDown as e:
-            fail(str(e))
-            return
         if r.get("locked"):
-            self.call_from_thread(self.ask_master, lambda pw: self.cred_call(op, ref, then, pw, on_error, **extra))
+            self.call_from_thread(self.ask_master, lambda pw: self.daemon_call(cmd, then, pw, **req))
             return
         if not r.get("ok"):
-            fail(r.get("error", "error"))
+            self.call_from_thread(self.notify, r.get("error", "error"), severity="error")
             return
         self.call_from_thread(then, r)
 
@@ -1217,39 +1148,23 @@ class QcApp(App[tuple | None]):
             return
         self.notify(text, title=f"{what} copied")
 
-    # ---------- creds ----------
+    # ---------- passwords of servers ----------
 
-    def cred_at(self, key: str | None = None) -> creds.Cred | None:
-        key = key or self.current_key()
-        return next((c for c in self.data.creds if c.ref == key), None)
-
-    def cred_for_action(self, action: str) -> creds.Cred | None:
-        """The cred under the cursor if the action applies to it (for the footer hints)."""
-        c = self.cred_at()
-        if c is None or c.problem:
-            return None
-        if action == "pass_take":
-            return c if c.scope == creds.SHARED else None
-        if action == "pass_out":
-            return c if c.scope == creds.MINE else None
-        if action == "pass_refresh":
-            return c if c.scope == creds.MINE and c.origin_parts else None
-        return c
-
-    def open_cred(self, ref: str) -> None:
-        """Enter on a cred: the view. A rejected one first asks for the new password; a locked vault — the master password."""
-        c = self.cred_at(ref)
-        if c is None:
+    def open_pass(self, server: str) -> None:
+        """Enter on a server: the view. A rejected password first asks for the new one; a password that is still
+        encrypted in its file and a locked vault — the master password (the daemon decrypts the files)."""
+        h = self.data.hosts.get(server)
+        if h is None:
             return
-        if ref in self.rejected:
-            self.cred_new_password(ref, lambda: self.push_screen(CredScreen(ref)), rejected=True,
-                                   cancelled=lambda: self.push_screen(CredScreen(ref)))
+        if server in self.rejected:
+            self.pass_new_password(server, lambda: self.push_screen(PassScreen(server)), rejected=True,
+                                   cancelled=lambda: self.push_screen(PassScreen(server)))
             return
-        if c.cipher and vault.initialized() and not self.vault_info.get("unlocked") and not self.daemon_error:
-            self.ask_master(lambda pw: self.unlock_then(pw, lambda: self.push_screen(CredScreen(ref))),
-                            "Master password — to open the cred")
+        if h.locked and vault.initialized() and not self.vault_info.get("unlocked") and not self.daemon_error:
+            self.ask_master(lambda pw: self.unlock_then(pw, lambda: self.push_screen(PassScreen(server))),
+                            "Master password — the password is encrypted")
             return
-        self.push_screen(CredScreen(ref))
+        self.push_screen(PassScreen(server))
 
     @work(thread=True, group="vault")
     def unlock_then(self, master: str, then) -> None:
@@ -1263,108 +1178,42 @@ class QcApp(App[tuple | None]):
             self.call_from_thread(self.ask_master, lambda pw: self.unlock_then(pw, then))
             return
         self.poll_tunnels()
+        self.call_from_thread(self.load_data)  # the files were decrypted
         self.call_from_thread(then)
 
-    def ask_optional_secret(self, title: str, then) -> None:
-        """A password asked twice; an empty first answer — 'no password'. Esc cancels everything."""
-        def first(a: str | None) -> None:
-            if a is None:
-                return
-            if a == "":
-                then("")
-                return
-
-            def second(b: str | None) -> None:
-                if b is None:
-                    return
-                if a != b:
-                    self.notify("the two entries differ — try again", severity="error")
-                    self.ask_optional_secret(title, then)
-                    return
-                then(a)
-
-            self.push_screen(AskScreen(f"{title} (again)", password=True), second)
-
-        self.push_screen(AskScreen(f"{title} — empty: no password", password=True), first)
-
-    def server_hint(self) -> str:
-        """host:port of the server under the cursor in Connections, if Ctrl+N was pressed right after leaving it."""
-        h = self.data.hosts.get(self.ssh_cursor or "")
-        return creds.addr_of(h) if h and self.came_from == "ssh" else ""
-
-    def action_pass_new(self) -> None:
-        if self.tab != "pass":
+    def pass_new_password(self, server: str, then=None, rejected: bool = False, cancelled=None) -> None:
+        h = self.data.hosts.get(server)
+        if h is None:
             return
-        hint, self.came_from = self.server_hint(), ""
+        title = (f"ssh refused the saved password of {server} — new password" if rejected
+                 else f"New password for {server}")
 
-        def got_name(name: str | None) -> None:
-            if not name or not name.strip():
-                return
+        def save(secret: str, scope: str) -> None:
             try:
-                name = creds.check_name(name)
-            except creds.CredError as e:
+                msg = edit.set_secret(self.data, server, "password", secret, scope)
+            except (edit.EditError, vault.VaultError) as e:
                 self.notify(str(e), severity="error")
                 return
-            self.push_screen(AskScreen(f"Cred '{name}': login (the user name on the server)", placeholder="e.g. alice"),
-                             lambda user: got_user(name, user))
-
-        def got_user(name: str, user: str | None) -> None:
-            if user is None:
-                return
-            self.push_screen(AskScreen(f"Cred '{name}': address host:port it fits (like a site in a browser)",
-                                       value=hint, placeholder="e.g. 10.0.0.1:22"),
-                             lambda addr: got_addr(name, user.strip(), addr))
-
-        def got_addr(name: str, user: str, addr: str | None) -> None:
-            if addr is None:
-                return
-            self.ask_optional_secret(f"Cred '{name}': password", lambda pw: got_pw(name, user, addr.strip(), pw))
-
-        def got_pw(name: str, user: str, addr: str, pw: str) -> None:
-            self.push_screen(AskScreen(f"Cred '{name}': whose? mine (only you) / shared (the whole team)", value="mine"),
-                             lambda scope: finish(name, user, addr, pw, scope))
-
-        def finish(name: str, user: str, addr: str, pw: str, scope: str | None) -> None:
-            if scope is None:
-                return
-            sc = creds.SHARED if scope.strip().lower().startswith("s") else creds.MINE
-            try:
-                if sc == creds.MINE and not vault.initialized():
-                    self.vault_init(lambda: finish(name, user, addr, pw, scope))
-                    return
-                c = creds.create(sc, name, user, [addr] if addr else [], pw or None)
-            except (creds.CredError, vault.VaultError) as e:
-                self.notify(str(e), severity="error")
-                return
-            vault.commit(f"qc: cred {c.ref}")
-            self.select_next["pass"] = c.ref
+            vault.commit(f"qc: password of {server} changed")
             self.load_data()
-            self.notify(f"{c.ref} saved", title="creds")
-
-        if not vault.initialized() and not vault.shared_initialized():
-            self.vault_init(self.action_pass_new)
-            return
-        self.push_screen(AskScreen("Name of the new cred", placeholder="e.g. bastion"), got_name)
-
-    def cred_new_password(self, ref: str, then=None, rejected: bool = False, cancelled=None) -> None:
-        c = self.cred_at(ref)
-        if c is None:
-            return
-        who = " (shared: it changes for everybody)" if c.scope == creds.SHARED else ""
-        title = (f"ssh refused the saved password of {c.name}{who} — new password" if rejected
-                 else f"New password for {c.name}{who}")
-
-        def got(secret: str) -> None:
-            try:
-                creds.set_password(ref, secret)
-            except (creds.CredError, vault.VaultError) as e:
-                self.notify(str(e), severity="error")
-                return
-            vault.commit(f"qc: cred {ref} password changed")
-            self.load_data()
-            self.notify(f"password of {ref} changed", title="creds")
+            self.notify(msg, title="passwords", timeout=8)
             if then:
                 then()
+
+        def got(secret: str) -> None:
+            can_system, can_mine = vault.system_initialized(), vault.initialized()
+            if not (can_system and can_mine):
+                save(secret, "system" if can_system else "mine")
+                return
+            first_scope = edit.default_scope(h)
+
+            def scoped(answer: str | None) -> None:
+                if answer is None:
+                    return
+                save(secret, "system" if answer.strip().lower().startswith("s") else "mine")
+
+            self.push_screen(AskScreen(f"{server}: whose password? mine (only you) / system (the whole team)",
+                                       value=first_scope), scoped)
 
         def first(a: str | None) -> None:
             if not a:
@@ -1377,7 +1226,7 @@ class QcApp(App[tuple | None]):
                     return
                 if a != b:
                     self.notify("the two entries differ — try again", severity="error")
-                    self.cred_new_password(ref, then, rejected, cancelled)
+                    self.pass_new_password(server, then, rejected, cancelled)
                     return
                 got(a)
 
@@ -1387,81 +1236,17 @@ class QcApp(App[tuple | None]):
 
     def action_pass_password(self) -> None:
         key = self.current_key()
-        if self.cred_at(key):
-            self.cred_new_password(key)
-
-    def action_pass_delete(self) -> None:
-        c = self.cred_at()
-        if c is None:
-            return
-
-        def yes(ok: bool | None) -> None:
-            if not ok:
-                return
-            try:
-                creds.delete(c.ref)
-            except creds.CredError as e:
-                self.notify(str(e), severity="error")
-                return
-            vault.commit(f"qc: cred {c.ref} removed")
-            self.load_data()
-            self.notify(f"{c.ref} deleted", title="creds")
-
-        self.push_screen(ConfirmScreen(f"Delete the cred {c.ref}?",
-                                       "It stays in the git history in encrypted form."
-                                       + (" A shared cred disappears for everybody." if c.scope == creds.SHARED else ""),
-                                       "Enter — delete, Esc — cancel"), yes)
-
-    def after_cred_op(self, msg: str, ref: str) -> None:
-        vault.commit(f"qc: {msg}")
-        self.select_next["pass"] = ref
-        self.load_data()
-        self.notify(msg, title="creds")
-
-    def action_pass_take(self) -> None:
-        c = self.cred_for_action("pass_take")
-        if c is None:
-            return
-        self.cred_call("take", c.ref, lambda r: self.after_cred_op(f"{c.ref} taken as {r['ref']}", r["ref"]))
-
-    def action_pass_out(self) -> None:
-        c = self.cred_for_action("pass_out")
-        if c is None:
-            return
-        if not vault.shared_initialized():
-            self.notify("shared creds are not set up — qc shared init", severity="error")
-            return
-        exists = creds.path_of(creds.SHARED, c.name).exists()
-
-        def go(ok: bool | None = True) -> None:
-            if ok:
-                self.cred_call("push", c.ref, lambda r: self.after_cred_op(f"{c.ref} sent to {r['ref']}", r["ref"]),
-                               overwrite=exists)
-
-        if exists:
-            self.push_screen(ConfirmScreen(f"Replace the shared cred '{c.name}'?",
-                                           "The shared one is overwritten with yours (the later change wins for "
-                                           "everybody).", "Enter — replace, Esc — cancel"), go)
-        else:
-            go()
-
-    def action_pass_refresh(self) -> None:
-        c = self.cred_for_action("pass_refresh")
-        if c is None:
-            return
-
-        def go(ok: bool | None) -> None:
-            if ok:
-                self.cred_call("refresh", c.ref, lambda r: self.after_cred_op(f"{c.ref} refreshed from shared", c.ref))
-
-        self.push_screen(ConfirmScreen(f"Refresh your copy '{c.name}' from the shared cred?",
-                                       "Your copy is overwritten (login, addresses, password).",
-                                       "Enter — refresh, Esc — cancel"), go)
+        if key in self.data.hosts:
+            self.pass_new_password(key)
 
     def action_pass_type(self) -> None:
-        key = self.current_key()
-        if self.mode == "kitty" and self.cred_at(key):
-            self.with_secret(key, lambda secret: self.exit(("type", secret)))
+        h = self.data.hosts.get(self.current_key() or "")
+        if self.mode != "kitty" or h is None:
+            return
+        if h.password:
+            self.exit(("type", h.password))
+        else:
+            self.notify("no password to type (none saved, or still encrypted)", severity="warning")
 
     @work(thread=True, group="vault")
     def action_lock(self) -> None:
@@ -1474,11 +1259,11 @@ class QcApp(App[tuple | None]):
         self.poll_tunnels()
 
     def connect(self, name: str) -> None:
-        """ssh to a server; if its passwords are in a locked vault — unlock it here first, then go."""
-        need = vault.chain_passwords(self.data, name)
-        if need and vault.initialized() and not self.daemon_error and not self.vault_info.get("unlocked"):
+        """ssh to a server; if a password on the way is still encrypted in its file — unlock the vault here first, then go."""
+        locked = any(self.data.hosts[n].locked for n in vault.host_chain(self.data, name))
+        if locked and vault.initialized() and not self.daemon_error and not self.vault_info.get("unlocked"):
             self.ask_master(lambda pw: self.unlock_then_connect(name, pw),
-                            f"{name} logs in with a password from the vault — master password")
+                            f"{name}: the password is encrypted — master password")
             return
         self.exit(("ssh", name))
 
@@ -1516,11 +1301,10 @@ class QcApp(App[tuple | None]):
             self.open_editor([settings._file()], None, "settings", commit=False)
             return
         if tab == "pass":
-            c = self.cred_at()
-            if c is None:
-                self.action_pass_new()
-            else:
-                self.open_editor([c.file], None, c.ref)
+            key = self.current_key()
+            if key in self.data.hosts:
+                path, line = edit.locate(self.data, "ssh", key)
+                self.open_editor([path], line, key)
             return
         if tab not in TREE_TABS:
             return
@@ -1588,7 +1372,6 @@ class QcApp(App[tuple | None]):
             self.notify(str(e), severity="error")
             return
         before = edit.snapshot(files)
-        cred_before = edit.cred_snapshot(files)
         with self.suspend():
             subprocess.run(cmd)
         if draft and draft.rollback_if_untouched():
@@ -1601,29 +1384,14 @@ class QcApp(App[tuple | None]):
             return
         if edit.snapshot(files) == before:
             return
-        # a cred whose plain part was edited: its encrypted copy is brought in line (needs the keys), then check + commit
-        self.reseal_then(edit.creds_to_reseal(cred_before),
-                         lambda: self.finish_edit(files, line, what, draft))
-
-    def reseal_then(self, refs: list[str], then) -> None:
-        if not refs:
-            then()
-            return
-        ref, rest = refs[0], refs[1:]
-
-        def done(r: dict) -> None:
-            if r.get("changed"):
-                self.notify(f"{ref}: the encrypted part now matches the file", title="cred")
-            self.reseal_then(rest, then)
-
-        self.cred_call("reseal", ref, done, on_error=lambda: self.reseal_then(rest, then))
+        self.finish_edit(files, line, what, draft)
 
     def finish_edit(self, files: list, line: int | None, what: str, draft) -> None:
         rels = ", ".join(str(f.relative_to(paths.data_dir())) if paths.data_dir() in f.parents else str(f)
                          for f in files)
         r = edit.after_edit(files, f"qc: edit {what} ({rels})")
         for n in r.notes:
-            self.notify(n, title="creds", timeout=8)
+            self.notify(n, title="edit", timeout=8)
         if draft and self.tab in TREE_TABS:
             self.select_next[self.tab] = draft.name
         self.load_data()

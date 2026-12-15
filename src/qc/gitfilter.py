@@ -341,10 +341,12 @@ def relay(root: Path, decrypt: Decrypt) -> list[str]:
                 fh.write(new)
             os.replace(tmp, path)
             changed.append(rel)
-    if changed:
-        # git remembers the size of the file it saw last; a rewritten file would look "modified" until git cleans it
-        # again: `git add` does that and stores the same blob (the cipher comes from the cache) with fresh stat data
-        _git(root, "add", "--", *changed)
+    # git remembers the size of the file it saw last; a rewritten file would look "modified" until git cleans it
+    # again: `git add` does that and stores the same blob (the cipher comes from the cache) with fresh stat data.
+    # Only for files that really are unchanged — a file with the user's own edits is not staged behind his back.
+    for rel in changed:
+        if _git(root, "diff", "--quiet", "--", rel).returncode == 0:
+            _git(root, "add", "--", rel)
     return changed
 
 
