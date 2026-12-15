@@ -252,7 +252,7 @@ class Daemon:
             return f"no server '{s.via}' in ~/qc/ssh", False
         if s.keep_open:
             if not locked_ok(self, st):
-                return "the password vault is locked — unlock it in the Passwords tab or with qc unlock", True
+                return "the password vault is locked — unlock it in the Creds tab or with qc unlock", True
             for other in self.tunnels.values():
                 if other is not st and other.spec.keep_open and other.spec.via == s.via \
                         and other.state in ("starting", "running"):
@@ -261,7 +261,7 @@ class Daemon:
         if s.local < config.unprivileged_port_start():
             return f"port {s.local} cannot be opened without root — use a port above 1024", False
         if not locked_ok(self, st):
-            return "the password vault is locked — unlock it in the Passwords tab or with qc unlock", True
+            return "the password vault is locked — unlock it in the Creds tab or with qc unlock", True
         for other in self.tunnels.values():
             if (other is not st and other.spec.local == s.local and ports.overlap(other.spec.bind, s.bind)
                     and other.state in ("starting", "running")):
@@ -512,7 +512,7 @@ class Daemon:
                 return {"ok": False, "error": f"no server with a saved password for the prompt {prompt.strip()!r}"}
             r = self.secret(entry)
             if r.get("locked"):
-                r["error"] = "the password vault is locked — unlock it in the Passwords tab or with qc unlock"
+                r["error"] = "the password vault is locked — unlock it in the Creds tab or with qc unlock"
             return r
 
         if parsed is None:  # a one-time code and the like: ask the user, never keep it
